@@ -7,7 +7,6 @@ pub mod bind_groups {
         pub dir_buffer: wgpu::BufferBinding<'a>,
         pub center_buffer: wgpu::BufferBinding<'a>,
         pub light_buffer: wgpu::BufferBinding<'a>,
-        pub spec_buffer: wgpu::BufferBinding<'a>,
         pub pass1_output: &'a wgpu::TextureView,
     }
     const LAYOUT_DESCRIPTOR0: wgpu::BindGroupLayoutDescriptor = wgpu::BindGroupLayoutDescriptor {
@@ -35,16 +34,6 @@ pub mod bind_groups {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 6,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 7,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -85,10 +74,6 @@ pub mod bind_groups {
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::Buffer(bindings.light_buffer),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::Buffer(bindings.spec_buffer),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -151,37 +136,28 @@ pub fn create_pipeline_layout(device: &wgpu::Device) -> wgpu::PipelineLayout {
         immediate_size: 0,
     })
 }
-pub const AVG_BIN_COS: f32 = 0.70370376f32;
-pub const C_INNER: f32 = 0.88888896f32;
-pub const C_OUTER: f32 = 0.4444445f32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct CenterData {
     pub normal_and_mat: [half::f16; 4],
     pub color_and_pad: [half::f16; 4],
 }
-pub const DIR_COUNT: i32 = 9i32;
+pub const DEPTH_SCALE: f32 = 100f32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct DirData {
     pub dir_and_length: [half::f16; 4],
 }
 pub const ENTRY_MAIN_DENOISE_PASS1: &str = "main_denoise_pass1";
-pub const K_INNER: f32 = 0.515388f32;
-pub const K_OUTER: f32 = 1.425219f32;
+pub const K_DIR_GLOSSY: f32 = 20000f32;
+pub const K_DIR_MATTE: f32 = 100f32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct LightData {
     pub light_and_noisy: [half::f16; 4],
 }
-pub const NEAR_D2: i32 = 2i32;
-pub const NEAR_DEPTH: f32 = 0.9f32;
-pub const RADIUS: i32 = 3i32;
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct SpecData {
-    pub spec_dir: [half::f16; 4],
-}
+pub const MAT_GLOSSY_THRESHOLD: f32 = 0.35f32;
+pub const RADIUS: i32 = 2i32;
 pub trait SetBindGroup {
     fn set_bind_group(
         &mut self,

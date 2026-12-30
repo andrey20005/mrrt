@@ -1,8 +1,8 @@
-// Проход 1: пространственно-направленный денойзер в небольшом ромбе радиуса 3.
-// Выход — промежуточная HDR-текстура освещённости (до умножения на цвет и tonemapping).
+// Проход 1: пространственное сглаживание reflected_light среди соседей
+// с похожим направлением и длиной пути. Корзин здесь нет.
 enable f16;
 
-// 8 байт на пиксель: только направление и длина пути.
+// 8 байт на пиксель: направление луча и длина пути.
 // Знак длины пути кодирует шумность: положительная — шумный путь, отрицательная — чистый.
 struct DirData {
     dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length
@@ -21,83 +21,23 @@ struct LightData {
 }
 @binding(6) @group(0) var<storage, read> light_buffer: array<LightData>;
 
-// Направление зеркального отражения центрального пикселя (читается один раз на пиксель).
-struct SpecData {
-    spec_dir: vec4<f16>, // xyz: mirror reflection dir, w: 0.0
-}
-@binding(7) @group(0) var<storage, read> spec_buffer: array<SpecData>;
-
-// Промежуточная текстура для передачи освещённости во второй проход
+// Выход первого прохода — очищенный свет в HDR-текстуру.
 @binding(3) @group(0) var pass1_output: texture_storage_2d<rgba16float, write>;
 
-// Соседи перебираются двойным циклом по dx, dy по ромбу |dx| + |dy| <= 3:
-// квадрат 7x7 со срезанными углами. Точность формы некритична, зато проще и быстрее.
-// Массив смещений не нужен — координаты считаются прямо в цикле.
-const RADIUS: i32 = 3;
-
-// Ближайшие 8 соседей (dx^2 + dy^2 <= 2) на плоской поверхности
-// (почти одинаковая длина пути) получают коэффициент 1.0, как центральный пиксель.
-const NEAR_D2: i32 = 2;
-const NEAR_DEPTH: f32 = 0.9;
-
-// Пространственный вес Гаусса exp(-d2 / 12) по квадрату расстояния d2.
-fn gauss_weight(d2: i32) -> f32 {
-    switch (d2) {
-        case 0: { return 1.0; }
-        case 1: { return 0.920044415; }
-        case 2: { return 0.846481725; }
-        case 4: { return 0.716531311; }
-        case 5: { return 0.659240630; }
-        case 8: { return 0.513417119; }
-        case 9: { return 0.472366553; }
-        default: { return 0.0; }
-    }
-}
-
-// 9 направленных корзин: центр, 4 осевые ближе к нормали и 4 диагональные дальше.
-// Прежние коэффициенты дают более высокий вес свету около нормали и не затемняют кадр.
-const DIR_COUNT: i32 = 9;
-const K_INNER: f32 = 0.515388;
-const K_OUTER: f32 = 1.425219;
-const C_INNER: f32 = 0.88888896;
-const C_OUTER: f32 = 0.4444445;
-// Средний косинус по всем 9 корзинам: (1 + 4*C_INNER + 4*C_OUTER) / 9.
-const AVG_BIN_COS: f32 = 0.70370376;
-
-// Возвращает номер корзины 0..8 или -1, если луч ниже горизонта.
-// Эквивалент выбора максимального dot(nd, bins_dir[i]), но без массива направлений.
-fn select_bin(u: f32, v: f32, w: f32) -> i32 {
-    if (w < 0.0) { return -1; }
-
-    let U = abs(u);
-    let V = abs(v);
-    let M = max(U, V);
-
-    let s_center = w;
-    let s_inner = C_INNER * (w + K_INNER * M);
-    let s_outer = C_OUTER * (w + K_OUTER * (U + V));
-
-    if (s_center >= s_inner && s_center >= s_outer) { return 0; }
-
-    if (s_inner >= s_outer) {
-        if (U >= V) {
-            return select(2, 1, u >= 0.0);
-        }
-        return select(4, 3, v >= 0.0);
-    }
-
-    if (u >= 0.0) {
-        return select(7, 5, v >= 0.0);
-    }
-    return select(8, 6, v >= 0.0);
-}
-
-// Добавляет усреднённый свет корзины с её косинусным весом.
-// acc.rgb — накопленная освещённость, acc.w — сумма косинусов занятых корзин.
-fn add_bin(acc: vec4f, bin: vec4f, cos_weight: f32) -> vec4f {
-    if (bin.w <= 0.001) { return acc; }
-    return vec4f(acc.rgb + bin.rgb / bin.w * cos_weight, acc.w + cos_weight);
-}
+// Радиус окна в пикселях: перебор идёт квадратом (2*RADIUS+1) x (2*RADIUS+1).
+const RADIUS: i32 = 2;
+// R_eff = RADIUS * sqrt(2), квадрат — 2 * RADIUS^2.
+// Считается от RADIUS, чтобы радиус можно было менять без ручной правки веса.
+// Чувствительность к разнице длины пути:
+// w_depth = max(0, 1 - diff^2 * DEPTH_SCALE). Больше — строже (быстрее отсекает).
+const DEPTH_SCALE: f32 = 100.0;
+// Порог "матовости": mat_t < 0.35 — глянцевые (строгий k_dir), иначе матовые.
+const MAT_GLOSSY_THRESHOLD: f32 = 0.35;
+// Коэффициент в w_dir = 1 - k_dir * (1 - cos)^3:
+// для матовых 100 (широкий конус направлений),
+// для глянцевых 20000 (почти точное совпадение направлений).
+const K_DIR_MATTE: f32 = 100.0;
+const K_DIR_GLOSSY: f32 = 20000.0;
 
 @compute @workgroup_size(16, 16)
 fn main_denoise_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -105,10 +45,12 @@ fn main_denoise_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (global_id.x >= dimensions.x || global_id.y >= dimensions.y) { return; }
 
     let idx = global_id.y * dimensions.x + global_id.x;
-    let center_light = light_buffer[idx];
+    let center_dir_data = dir_buffer[idx];
+    let center_signed_length = f32(center_dir_data.dir_and_length.w);
 
-    // Если шума на этом пути не было, передаём свет во второй проход без размытия.
-    if (center_light.light_and_noisy.w < 0.0) {
+    // Чистые пиксели (зеркала, прямой свет, фон) пробрасываем без изменений.
+    if (center_signed_length < 0.0) {
+        let center_light = light_buffer[idx];
         let center_reflected = vec3f(
             f32(center_light.light_and_noisy.x),
             f32(center_light.light_and_noisy.y),
@@ -118,68 +60,26 @@ fn main_denoise_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
+    // center_buffer читается один раз на пиксель.
     let center_data = center_buffer[idx];
-    let center_normal = normalize(vec3f(
-        f32(center_data.normal_and_mat.x),
-        f32(center_data.normal_and_mat.y),
-        f32(center_data.normal_and_mat.z)
-    ));
-    let center_path_length = max(abs(f32(dir_buffer[idx].dir_and_length.w)), 0.0001);
-    // Тип материала: 0 — зеркало, 1 — матовый, между 0 и 1 — полуматовый.
-    // У односторонних поверхностей знак отрицательный, поэтому берём модуль.
     let mat_t = clamp(abs(f32(center_data.normal_and_mat.w)), 0.0, 1.0);
+    let k_dir = select(K_DIR_GLOSSY, K_DIR_MATTE, mat_t >= MAT_GLOSSY_THRESHOLD);
 
-    // Локальный базис вокруг нормали
-    let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(center_normal.x) > 0.9);
-    let tangent = normalize(cross(up, center_normal));
-    let bitangent = cross(center_normal, tangent);
+    let center_path_length = max(center_signed_length, 0.0001);
+    let center_dir = normalize(vec3f(
+        f32(center_dir_data.dir_and_length.x),
+        f32(center_dir_data.dir_and_length.y),
+        f32(center_dir_data.dir_and_length.z)
+    ));
 
-    // Направление зеркального отражения для сужения корзин полуматовых поверхностей.
-    let spec_data = spec_buffer[idx].spec_dir;
-    let spec_raw = vec3f(f32(spec_data.x), f32(spec_data.y), f32(spec_data.z));
-    let spec_len = length(spec_raw);
-    let spec_dir = select(center_normal, spec_raw / max(spec_len, 0.0001), spec_len > 0.0001);
+    let r_eff_sq = 2.0 * f32(RADIUS * RADIUS);
 
-    // Базовые направления 9 корзин (для матовой поверхности, t = 1).
-    // Для полуматовых смешиваем их с зеркальным направлением: при t -> 0
-    // все корзины стягиваются к блику, при t = 1 остаются диффузными.
-    let base0 = center_normal;
-    let base1 = normalize(center_normal + K_INNER * tangent);
-    let base2 = normalize(center_normal - K_INNER * tangent);
-    let base3 = normalize(center_normal + K_INNER * bitangent);
-    let base4 = normalize(center_normal - K_INNER * bitangent);
-    let base5 = normalize(center_normal + K_OUTER * (tangent + bitangent));
-    let base6 = normalize(center_normal + K_OUTER * (tangent - bitangent));
-    let base7 = normalize(center_normal - K_OUTER * (tangent - bitangent));
-    let base8 = normalize(center_normal - K_OUTER * (tangent + bitangent));
+    var accum = vec3f(0.0);
+    var weight_sum = 0.0;
 
-    let bin_dir0 = normalize(mix(spec_dir, base0, mat_t));
-    let bin_dir1 = normalize(mix(spec_dir, base1, mat_t));
-    let bin_dir2 = normalize(mix(spec_dir, base2, mat_t));
-    let bin_dir3 = normalize(mix(spec_dir, base3, mat_t));
-    let bin_dir4 = normalize(mix(spec_dir, base4, mat_t));
-    let bin_dir5 = normalize(mix(spec_dir, base5, mat_t));
-    let bin_dir6 = normalize(mix(spec_dir, base6, mat_t));
-    let bin_dir7 = normalize(mix(spec_dir, base7, mat_t));
-    let bin_dir8 = normalize(mix(spec_dir, base8, mat_t));
-    let is_matte = mat_t >= 0.999;
-
-    // 9 отдельных аккумуляторов вместо массива: x,y,z — свет * вес, w — сумма весов.
-    var bin0 = vec4f(0.0);
-    var bin1 = vec4f(0.0);
-    var bin2 = vec4f(0.0);
-    var bin3 = vec4f(0.0);
-    var bin4 = vec4f(0.0);
-    var bin5 = vec4f(0.0);
-    var bin6 = vec4f(0.0);
-    var bin7 = vec4f(0.0);
-    var bin8 = vec4f(0.0);
-
+    // 5x5, шаг 1, R_eff^2 = 8.0.
     for (var dy = -RADIUS; dy <= RADIUS; dy = dy + 1) {
         for (var dx = -RADIUS; dx <= RADIUS; dx = dx + 1) {
-            if (abs(dx) + abs(dy) > 3) { continue; }
-            let d2 = dx * dx + dy * dy;
-
             let nx = i32(global_id.x) + dx;
             let ny = i32(global_id.y) + dy;
 
@@ -188,88 +88,44 @@ fn main_denoise_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
             }
 
             let n_idx = u32(ny) * dimensions.x + u32(nx);
-            let neighbor_light = light_buffer[n_idx];
 
-            // Чистые пиксели (зеркала, прямой свет, фон) не подмешиваем
-            if (neighbor_light.light_and_noisy.w < 0.0) { continue; }
-
+            // Сначала читаем и проверяем только dir_buffer — до чтения света.
             let neighbor_dir_data = dir_buffer[n_idx];
-            let neighbor_path_length = max(abs(f32(neighbor_dir_data.dir_and_length.w)), 0.0001);
+            let signed_length = f32(neighbor_dir_data.dir_and_length.w);
+            if (signed_length < 0.0) { continue; }
+
             let neighbor_dir = vec3f(
                 f32(neighbor_dir_data.dir_and_length.x),
                 f32(neighbor_dir_data.dir_and_length.y),
                 f32(neighbor_dir_data.dir_and_length.z)
             );
+
+            let cos_dir = clamp(dot(center_dir, neighbor_dir), -1.0, 1.0);
+            let d = 1.0 - cos_dir;
+            let w_dir = 1.0 - k_dir * d * d * d;
+            if (w_dir <= 0.0) { continue; }
+
+            let neighbor_path_length = max(signed_length, 0.0001);
+            let diff = neighbor_path_length / center_path_length - 1.0;
+            let w_depth = max(0.0, 1.0 - diff * diff * DEPTH_SCALE);
+            if (w_depth <= 0.0) { continue; }
+
+            let w_spatial = exp(-2.0 * f32(dx * dx + dy * dy) / r_eff_sq);
+            let weight = w_spatial * w_depth * w_dir;
+            if (weight <= 0.0001) { continue; }
+
+            let neighbor_light = light_buffer[n_idx];
             let neighbor_reflected = vec3f(
                 f32(neighbor_light.light_and_noisy.x),
                 f32(neighbor_light.light_and_noisy.y),
                 f32(neighbor_light.light_and_noisy.z)
             );
 
-            let u = dot(neighbor_dir, tangent);
-            let v = dot(neighbor_dir, bitangent);
-            let w = dot(neighbor_dir, center_normal);
-            var bin_idx: i32 = -1;
-            if (is_matte) {
-                bin_idx = select_bin(u, v, w);
-            } else if (w >= 0.0) {
-                // Для полуматовых корзины уже повёрнуты к блику, симметрия
-                // относительно базиса нарушена — ищем максимум по 9 dot.
-                var best = dot(neighbor_dir, bin_dir0);
-                bin_idx = 0;
-                let s1 = dot(neighbor_dir, bin_dir1);
-                if (s1 > best) { best = s1; bin_idx = 1; }
-                let s2 = dot(neighbor_dir, bin_dir2);
-                if (s2 > best) { best = s2; bin_idx = 2; }
-                let s3 = dot(neighbor_dir, bin_dir3);
-                if (s3 > best) { best = s3; bin_idx = 3; }
-                let s4 = dot(neighbor_dir, bin_dir4);
-                if (s4 > best) { best = s4; bin_idx = 4; }
-                let s5 = dot(neighbor_dir, bin_dir5);
-                if (s5 > best) { best = s5; bin_idx = 5; }
-                let s6 = dot(neighbor_dir, bin_dir6);
-                if (s6 > best) { best = s6; bin_idx = 6; }
-                let s7 = dot(neighbor_dir, bin_dir7);
-                if (s7 > best) { best = s7; bin_idx = 7; }
-                let s8 = dot(neighbor_dir, bin_dir8);
-                if (s8 > best) { best = s8; bin_idx = 8; }
-            }
-            if (bin_idx < 0) { continue; }
-
-            let diff = neighbor_path_length / center_path_length - 1.0;
-            let w_depth = max(0.0, 1.0 - diff * diff * 100.0);
-            let is_near = d2 <= NEAR_D2 && w_depth >= NEAR_DEPTH;
-            let w_spatial = select(gauss_weight(d2) * w_depth, 1.0, is_near);
-
-            let contribution = vec4f(neighbor_reflected, 1.0) * w_spatial;
-            switch (bin_idx) {
-                case 0: { bin0 += contribution; }
-                case 1: { bin1 += contribution; }
-                case 2: { bin2 += contribution; }
-                case 3: { bin3 += contribution; }
-                case 4: { bin4 += contribution; }
-                case 5: { bin5 += contribution; }
-                case 6: { bin6 += contribution; }
-                case 7: { bin7 += contribution; }
-                case 8: { bin8 += contribution; }
-                default: {}
-            }
+            accum += neighbor_reflected * weight;
+            weight_sum += weight;
         }
     }
 
-    // Усредняем каждую корзину, умножаем на её косинус и делим на сумму косинусов
-    // занятых корзин. Так яркость не скачет от кадра к кадру, когда часть корзин пуста.
-    var acc = vec4f(0.0);
-    acc = add_bin(acc, bin0, 1.0);
-    acc = add_bin(acc, bin1, C_INNER);
-    acc = add_bin(acc, bin2, C_INNER);
-    acc = add_bin(acc, bin3, C_INNER);
-    acc = add_bin(acc, bin4, C_INNER);
-    acc = add_bin(acc, bin5, C_OUTER);
-    acc = add_bin(acc, bin6, C_OUTER);
-    acc = add_bin(acc, bin7, C_OUTER);
-    acc = add_bin(acc, bin8, C_OUTER);
-    let irradiance = acc.rgb * (AVG_BIN_COS / max(acc.w, 0.001));
-
+    let irradiance = accum / max(weight_sum, 0.001);
     textureStore(pass1_output, vec2<i32>(global_id.xy), vec4f(irradiance, 1.0));
 }

@@ -9,7 +9,7 @@ use crate::fps_counter::FrameTimeCounter;
 use crate::polygon::{Polygon, PolygonSliceExt};
 use crate::bvh::{self, BvhNode};
 use crate::obj_parser;
-use crate::shaders::{path_splitter, compositor, denoise_pass1, denoise_pass2, primary_raster};
+use crate::shaders::{path_splitter, compositor, denoise_pass1, denoise_pass2, denoise_pass3, primary_raster};
 use crate::texture_mapping::{RenderTexture, TextureMapping};
 
 // G-buffer для первого попадания камерного луча, заполняется растеризацией.
@@ -92,11 +92,12 @@ pub struct RayApp {
     primary_vertex_count: u32,
     gbuffer: GBuffer,
 
-    // Вычислительные пайплайны: трассировка, простой композитинг и денойзер из двух этапов
+    // Вычислительные пайплайны: трассировка, простой композитинг и денойзер из трёх этапов
     path_splitter_pipeline: wgpu::ComputePipeline,
     compositor_pipeline: wgpu::ComputePipeline,
     denoise_pass1_pipeline: wgpu::ComputePipeline,
     denoise_pass2_pipeline: wgpu::ComputePipeline,
+    denoise_pass3_pipeline: wgpu::ComputePipeline,
     denoise_enabled: bool,
     
     // Бинд-группы для каждого прохода
@@ -105,10 +106,14 @@ pub struct RayApp {
     bind_group_compositor: compositor::bind_groups::BindGroup0,
     bind_group_denoise_pass1: denoise_pass1::bind_groups::BindGroup0,
     bind_group_denoise_pass2: denoise_pass2::bind_groups::BindGroup0,
+    bind_group_denoise_pass3: denoise_pass3::bind_groups::BindGroup0,
 
-    // Промежуточная HDR-текстура между этапами денойзера
-    denoise_pass1_texture: wgpu::Texture,
-    denoise_pass1_view: wgpu::TextureView,
+    // Промежуточные HDR-текстуры между этапами денойзера:
+    // Pass 1 -> tex_a -> Pass 2 -> tex_b -> Pass 3 -> output_texture.
+    denoise_tex_a: wgpu::Texture,
+    denoise_tex_a_view: wgpu::TextureView,
+    denoise_tex_b: wgpu::Texture,
+    denoise_tex_b_view: wgpu::TextureView,
     
     // Буферы с данными сцены и промежуточными результатами трассировки
     uniform_buffer:   wgpu::Buffer,
@@ -288,10 +293,9 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
-        // Промежуточная rgba16float-текстура для передачи освещённости из первого
-        // прохода денойзера во второй.
-        let denoise_pass1_texture = state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Denoise Pass 1 Output"),
+        // Две промежуточные rgba16float-текстуры между тремя проходами денойзера.
+        let denoise_tex_a = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Denoise Tex A"),
             size: wgpu::Extent3d {
                 width: v_width,
                 height: v_height,
@@ -304,7 +308,23 @@ impl AppLogic for RayApp {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let denoise_pass1_view = denoise_pass1_texture.create_view(&Default::default());
+        let denoise_tex_a_view = denoise_tex_a.create_view(&Default::default());
+
+        let denoise_tex_b = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Denoise Tex B"),
+            size: wgpu::Extent3d {
+                width: v_width,
+                height: v_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let denoise_tex_b_view = denoise_tex_b.create_view(&Default::default());
 
         let gbuffer = GBuffer::new(&state.device, v_width, v_height);
 
@@ -398,6 +418,14 @@ impl AppLogic for RayApp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let denoise_pass3_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Denoise Pass 3 Pipeline"),
+            layout: Some(&denoise_pass3::create_pipeline_layout(&state.device)),
+            module: &denoise_pass3::create_shader_module(&state.device),
+            entry_point: Some(denoise_pass3::ENTRY_MAIN_DENOISE_PASS3),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
 
         let bindings_raster = primary_raster::bind_groups::BindGroupLayout0 {
             uf: uniform_buffer.as_entire_buffer_binding(),
@@ -429,19 +457,26 @@ impl AppLogic for RayApp {
             dir_buffer: dir_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
             light_buffer: light_buffer.as_entire_buffer_binding(),
-            spec_buffer: spec_buffer.as_entire_buffer_binding(),
-            pass1_output: &denoise_pass1_view,
+            pass1_output: &denoise_tex_a_view,
         };
         let bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
 
         let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
             dir_buffer: dir_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
-            spec_buffer: spec_buffer.as_entire_buffer_binding(),
-            pass1_input: &denoise_pass1_view,
-            output_texture: render_texture.texture_view(),
+            pass1_input: &denoise_tex_a_view,
+            pass2_output: &denoise_tex_b_view,
         };
         let bind_group_denoise_pass2 = denoise_pass2::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass2);
+
+        let bindings_denoise_pass3 = denoise_pass3::bind_groups::BindGroupLayout0 {
+            dir_buffer: dir_buffer.as_entire_buffer_binding(),
+            center_buffer: center_buffer.as_entire_buffer_binding(),
+            spec_buffer: spec_buffer.as_entire_buffer_binding(),
+            pass2_input: &denoise_tex_b_view,
+            output_texture: render_texture.texture_view(),
+        };
+        let bind_group_denoise_pass3 = denoise_pass3::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass3);
 
         let w = state.size.width as f32;
         let h = state.size.height as f32;
@@ -460,14 +495,18 @@ impl AppLogic for RayApp {
             compositor_pipeline,
             denoise_pass1_pipeline,
             denoise_pass2_pipeline,
+            denoise_pass3_pipeline,
             denoise_enabled: true,
             bind_group_primary_raster,
             bind_group_path_splitter,
             bind_group_compositor,
             bind_group_denoise_pass1,
             bind_group_denoise_pass2,
-            denoise_pass1_texture,
-            denoise_pass1_view,
+            bind_group_denoise_pass3,
+            denoise_tex_a,
+            denoise_tex_a_view,
+            denoise_tex_b,
+            denoise_tex_b_view,
             uniform_buffer,
             polygons_buffer,
             bvh_buffer,
@@ -524,9 +563,9 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
-        // Пересоздаём промежуточную текстуру денойзера под новый размер
-        self.denoise_pass1_texture = state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Denoise Pass 1 Output"),
+        // Пересоздаём промежуточные текстуры денойзера под новый размер
+        self.denoise_tex_a = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Denoise Tex A"),
             size: wgpu::Extent3d {
                 width: v_width,
                 height: v_height,
@@ -539,7 +578,23 @@ impl AppLogic for RayApp {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        self.denoise_pass1_view = self.denoise_pass1_texture.create_view(&Default::default());
+        self.denoise_tex_a_view = self.denoise_tex_a.create_view(&Default::default());
+
+        self.denoise_tex_b = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Denoise Tex B"),
+            size: wgpu::Extent3d {
+                width: v_width,
+                height: v_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        self.denoise_tex_b_view = self.denoise_tex_b.create_view(&Default::default());
         self.gbuffer = GBuffer::new(&state.device, v_width, v_height);
 
         let bindings1 = path_splitter::bind_groups::BindGroupLayout0 {
@@ -566,19 +621,26 @@ impl AppLogic for RayApp {
             dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
             light_buffer: self.light_buffer.as_entire_buffer_binding(),
-            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
-            pass1_output: &self.denoise_pass1_view,
+            pass1_output: &self.denoise_tex_a_view,
         };
         self.bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
 
         let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
             dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
-            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
-            pass1_input: &self.denoise_pass1_view,
-            output_texture: self.render_texture.texture_view(),
+            pass1_input: &self.denoise_tex_a_view,
+            pass2_output: &self.denoise_tex_b_view,
         };
         self.bind_group_denoise_pass2 = denoise_pass2::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass2);
+
+        let bindings_denoise_pass3 = denoise_pass3::bind_groups::BindGroupLayout0 {
+            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
+            center_buffer: self.center_buffer.as_entire_buffer_binding(),
+            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
+            pass2_input: &self.denoise_tex_b_view,
+            output_texture: self.render_texture.texture_view(),
+        };
+        self.bind_group_denoise_pass3 = denoise_pass3::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass3);
     }
 
     fn handle_input(&mut self, state: &AppState, event: &WindowEvent) -> bool {
@@ -732,10 +794,10 @@ impl AppLogic for RayApp {
         } // Завершение compute-пасса создает барьер: данные готовы ко второму проходу.
 
         // ==========================================
-        // ШАГ 2: ДЕНОЙЗЕР ИЗ ДВУХ ЭТАПОВ (или простой композитинг, если выключен)
+        // ШАГ 2: ДЕНОЙЗЕР ИЗ ТРЁХ ЭТАПОВ (или простой композитинг, если выключен)
         // ==========================================
         if self.denoise_enabled {
-            // Этап 1: направленный пространственный денойзер в текстуру освещённости
+            // Этап 1: сглаживание reflected_light в tex_a
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Pass 2: Denoise Pass 1"),
@@ -746,7 +808,7 @@ impl AppLogic for RayApp {
                 cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
             }
 
-            // Этап 2: разреженный денойзер и финальный композитинг
+            // Этап 2: разреженное сглаживание из tex_a в tex_b
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Pass 3: Denoise Pass 2"),
@@ -754,6 +816,17 @@ impl AppLogic for RayApp {
                 });
                 cpass.set_pipeline(&self.denoise_pass2_pipeline);
                 denoise_pass2::set_bind_groups(&mut cpass, &self.bind_group_denoise_pass2);
+                cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
+            }
+
+            // Этап 3: сборка 9 корзин по очищенным лучам и финальный композитинг
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Pass 4: Denoise Pass 3"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.denoise_pass3_pipeline);
+                denoise_pass3::set_bind_groups(&mut cpass, &self.bind_group_denoise_pass3);
                 cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
             }
         } else {
