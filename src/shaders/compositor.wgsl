@@ -1,40 +1,29 @@
+// Второй проход: сборка финального изображения из буферов трассировки.
+// main_pass2 — без денойзера, main_denoise — пространственно-направленный денойзер.
 enable f16;
 
-struct Uniform {
-    time: f32,
-    aspect: vec2f,
-    camera_mat: mat3x3f,
-    camera_pos: vec3f,
-    camera_zoom: f32,
-    pixel_size: f32,
-    background_color: vec3f,
-    polygons_count: u32,
-    bounces: u32,
-    samples: u32,
-}
-@binding(0) @group(0) var<uniform> uf: Uniform;
-
-// РОВНО 16 байт
+// Ровно 16 байт на пиксель.
 struct NeighborDataCompact {
-    light_and_noisy: vec4<f16>, // x: reflected_light.r, y: reflected_light.g, z: reflected_light.b, w: has_noisy
-    dir_and_length: vec4<f16>,  // x: hit_dir.x, y: hit_dir.y, z: hit_dir.z, w: path_length
+    light_and_noisy: vec4<f16>, // xyz: reflected_light, w: has_noisy
+    dir_and_length: vec4<f16>,  // xyz: hit_dir, w: path_length
 }
 @binding(4) @group(0) var<storage, read> compact_buffer: array<NeighborDataCompact>;
 
-// РОВНО 16 байт
+// Ровно 16 байт на пиксель.
 struct CenterData {
-    normal_and_mat: vec4<f16>,  // x: hit_normal.x, y: hit_normal.y, z: hit_normal.z, w: hit_mat_type
-    color_and_pad: vec4<f16>,   // x: color.r, y: color.g, z: color.b, w: 0.0
+    normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
+    color_and_pad: vec4<f16>,   // xyz: color, w: 0.0
 }
 @binding(5) @group(0) var<storage, read> center_buffer: array<CenterData>;
 
 @binding(3) @group(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
 
+// Простой tonemapping, переводящий HDR-цвет в [0, 1].
 fn ton_mapping(x: vec3f) -> vec3f {
     return x * 1.2 / (x + vec3f(1.0));
 }
 
-// КОМПОЗИТИНГ 
+// КОМПОЗИТИНГ БЕЗ ДЕНОЙЗЕРА: цвет точки умножается на накопленный свет.
 @compute @workgroup_size(16, 16)
 fn main_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let dimensions = textureDimensions(output_texture);
@@ -55,7 +44,7 @@ fn main_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
         f32(center_compact.light_and_noisy.z)
     );
 
-    // Базовая сборка цвета (в будущем здесь будет логика денойзера)
+    // Базовая сборка цвета
     var final_color = center_color * center_reflected;
 
     // Применяем tonemapping
@@ -66,7 +55,9 @@ fn main_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
     textureStore(output_texture, vec2<i32>(global_id.xy), vec4f(final_color, 1.));
 }
 
-// КОМПОЗИТИНГ С  ДЕНОЙЗЕРОМ
+// КОМПОЗИТИНГ С ДЕНОЙЗЕРОМ.
+// Для каждого пикселя собираем соседей в радиусе 2, раскладываем их направления
+// по 9 «корзинам» вокруг нормали и усредняем цвет с учётом направления и глубины.
 @compute @workgroup_size(16, 16)
 fn main_denoise(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let dimensions = textureDimensions(output_texture);
@@ -103,21 +94,12 @@ fn main_denoise(@builtin(global_invocation_id) global_id: vec3<u32>) {
     ));
     let center_path_length = f32(center_compact.dir_and_length.w);
 
+    // Локальный базис вокруг нормали для разложения направлений по корзинам
     let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(center_normal.x) > 0.9);
     let tangent = normalize(cross(up, center_normal));
     let bitangent = cross(center_normal, tangent);
 
-    // const DIR_COUNT = 5;
-    // var bins_dir = array<vec3f, DIR_COUNT>(
-    //     center_normal,
-    //     normalize(center_normal + tangent * 0.7),
-    //     normalize(center_normal - tangent * 0.7),
-    //     normalize(center_normal + bitangent * 0.7),
-    //     normalize(center_normal - bitangent * 0.7)
-    // );
-    // // x,y,z = накопленный цвет * вес, w = сумма весов
-    // var bins = array<vec4f, DIR_COUNT>(vec4f(0), vec4f(0), vec4f(0), vec4f(0), vec4f(0));
-
+    // 9 направлений: центр, 4 ближних и 4 диагональных луча
     const DIR_COUNT: i32 = 9;
     const k_inner: f32 = 0.515388; const k_outer: f32 = 1.425219;
     var bins_dir = array<vec3f, DIR_COUNT>(
@@ -134,7 +116,7 @@ fn main_denoise(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // x,y,z = накопленный цвет * вес, w = сумма весов
     var bins = array<vec4f, DIR_COUNT>(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
 
-    const radius = 2;
+    const radius = 3;
     const radius_div = 1 / f32(radius * 4);
     for (var dy = -radius; dy <= radius; dy = dy + 1) {
         for (var dx = -radius; dx <= radius; dx = dx + 1) {
@@ -172,21 +154,17 @@ fn main_denoise(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 }
             }
 
+            // Вес соседа: гауссиана по экранному расстоянию и штраф за
+            // отличие длины пути (сосед с другой глубиной почти не влияет).
             let diff = neighbor_path_length / center_path_length - 1;
-
             let dist_sq = f32(dx * dx + dy * dy);
-            // let w_spatial = 1.;
-            // let w_spatial = exp(-dist_sq * radius_div);
-            // let w_spatial = max(0, 1 - diff * diff * 10000);
             let w_spatial = exp(-dist_sq * radius_div) * max(0, 1 - diff * diff * 100);
 
             bins[bin_idx] += vec4f(neighbor_reflected, 1.0) * w_spatial;
         }
     }
 
-    // Избегаем деления на ноль, если все веса оказались нулевыми
-    // let final_weight = max(total_weight, 0.001);
-    // var final_color = accumulated_color / final_weight;
+    // Усредняем каждую корзину и взвешиваем по косинусу угла с нормалью
     var final_color = vec3f(0);
     for (var i = 0; i < DIR_COUNT; i++) {
         if (bins[i].w <= 0.001) { continue; }
@@ -195,7 +173,6 @@ fn main_denoise(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     // Применяем tonemapping и ограничиваем диапазон [0, 1]
     final_color = ton_mapping(final_color * (1.0 / f32(DIR_COUNT)) * center_color);
-    // final_color = ton_mapping(final_color * (1 / f32(DIR_COUNT)));
     final_color = max(vec3f(0.0), min(vec3f(1.0), final_color));
 
     textureStore(output_texture, vec2<i32>(global_id.xy), vec4f(final_color, 1.0));

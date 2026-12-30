@@ -34,9 +34,10 @@ impl TextureMapping {
             cache: None,
         });
 
-        return Self { render_pipeline };
+        Self { render_pipeline }
     }
 
+    /// Рисует текстуру рендера на весь экран (один полноэкранный прямоугольник из 2 треугольников).
     pub fn render(
         &mut         self, 
         bind_group0: &texture_mapping::bind_groups::BindGroup0,
@@ -66,18 +67,22 @@ impl TextureMapping {
 }
 
 
+/// Промежуточная текстура, в которую пишут вычислительные шейдеры.
+/// Хранит собственную bind-группу для сэмплирования при выводе на экран.
 pub struct RenderTexture {
     texture: wgpu::Texture,
-    texture_view: wgpu::TextureView, 
+    texture_view: wgpu::TextureView,
     render_bind_group: texture_mapping::bind_groups::BindGroup0,
-    
+
+    // Два сэмплера для переключения между линейным и пиксельным сглаживанием
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     use_pixel_art_style: bool,
-    
+
     window_width: u32,
     window_height: u32,
-    scale_percentage: f32, 
+    // Масштаб виртуального разрешения относительно размера окна (0.01..1.0)
+    scale_percentage: f32,
 }
 
 impl RenderTexture {
@@ -146,10 +151,10 @@ impl RenderTexture {
             view_formats: &[],
         });
 
-        // Создаем одну View, которая будет использоваться и на чтение, и на запись
+        // Одна View используется и как storage-текстура на запись, и как texture_2d на чтение
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Привязываем имена строго в соответствии с вашим WGSL (my_texture и my_sampler)
+        // Привязываем текстуру и сэмплер (имена совпадают с texture_mapping.wgsl)
         let bindings = texture_mapping::bind_groups::BindGroupLayout0 {
             my_texture: &texture_view,
             my_sampler: sampler,
@@ -205,7 +210,7 @@ impl RenderTexture {
         self.resize(state, self.window_width, self.window_height);
     }
 
-    // Ваш переименованный геттер
+    /// View текстуры для привязки в compute-шейдерах.
     pub fn texture_view(&self) -> &wgpu::TextureView {
         &self.texture_view
     }
@@ -214,6 +219,7 @@ impl RenderTexture {
         &self.render_bind_group
     }
 
+    /// Фактический размер промежуточной текстуры (окно * масштаб).
     pub fn virtual_size(&self) -> (u32, u32) {
         let w = ((self.window_width as f32 * self.scale_percentage) as u32).max(1);
         let h = ((self.window_height as f32 * self.scale_percentage) as u32).max(1);

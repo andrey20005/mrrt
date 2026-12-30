@@ -9,8 +9,7 @@ use crate::fps_counter::FrameTimeCounter;
 use crate::polygon::{Polygon, PolygonSliceExt};
 use crate::bvh::{self, BvhNode};
 use crate::obj_parser;
-// Подключаем оба новых шейдера вместо старого ray
-use crate::shaders::{path_splitter, compositor}; 
+use crate::shaders::{path_splitter, compositor};
 use crate::texture_mapping::{RenderTexture, TextureMapping};
 
 pub struct RayApp {
@@ -18,18 +17,21 @@ pub struct RayApp {
     render_texture: RenderTexture,
     texture_mapping: TextureMapping,
     
-    // Два пайплайна для двух шейдеров
+    // Два вычислительных пайплайна: трассировка путей и композитинг/денойзер
     path_splitter_pipeline: wgpu::ComputePipeline,
     compositor_pipeline: wgpu::ComputePipeline,
+    compositor_denoise_pipeline: wgpu::ComputePipeline,
+    denoise_enabled: bool,
     
-    // Две бинд-группы (используем правильные пути из wgsl_to_wgpu)
+    // Бинд-группы для каждого прохода
     bind_group_pass1: path_splitter::bind_groups::BindGroup0,
     bind_group_pass2: compositor::bind_groups::BindGroup0,
     
-    // Буфферы с данными
+    // Буферы с данными сцены и промежуточными результатами трассировки
     uniform_buffer:   wgpu::Buffer,
     polygons_buffer:  wgpu::Buffer,
     bvh_buffer:       wgpu::Buffer,
+    // Компактные полутоновые данные для денойзера (16 байт на пиксель)
     compact_buffer:   wgpu::Buffer,
     center_buffer:    wgpu::Buffer,
     
@@ -39,7 +41,6 @@ pub struct RayApp {
     start_time:     std::time::Instant,
     aspect:         glam::Vec2,
     pixel_size:     f32,
-    polygons_count: u32,
     
     // для анализа частоты кадров
     fps_counter:        FrameTimeCounter,
@@ -49,7 +50,9 @@ pub struct RayApp {
 
 impl AppLogic for RayApp {
     fn new(state: &AppState) -> Self {
-        // --- ЗАГРУЗКА ВСЕХ МОДЕЛЕЙ (БЕЗ ИЗМЕНЕНИЙ) ---
+        // --- ЗАГРУЗКА МОДЕЛЕЙ СЦЕНЫ ---
+        // Каждая модель: (файл, цвет/яркость, тип материала, сдвиг, поворот).
+        // Материал t: -1..1 — смесь зеркала и диффуза, 2 — источник света.
         let mut scene_polygons = Vec::new();
         let models_config = [
             ("cornell_box_walls_and_floor.obj",  Vec3::new(0.8, 0.8, 0.8),      -1.0, Vec3::ZERO, Mat3::IDENTITY),
@@ -58,11 +61,8 @@ impl AppLogic for RayApp {
             ("cornell_box_blue_wall.obj",        Vec3::new(0.05, 0.05, 0.99),   -1.0, Vec3::ZERO, Mat3::IDENTITY),
             ("cornell_box_lamp.obj",             Vec3::new(1.0, 1.0, 1.0) * 5., -2.0, Vec3::ZERO, Mat3::from_diagonal(Vec3::new(2., 1., 2.))),
             ("suzanne.obj", Vec3::new(0.9, 0.9, 0.9), 1.0, Vec3::new(0.35, 0.001, 0.51), Mat3::IDENTITY),
-            // ("suzanne_low.obj", Vec3::new(0.9, 0.9, 0.9), 1.0, Vec3::new(0.35, 0.001, 0.51), Mat3::IDENTITY),
             ("dragon.obj",  Vec3::new(0.95, 0.85, 0.2), 0.5, Vec3::new(-0.11, 0.001, -0.42), Mat3::from_rotation_y(-40.0_f32.to_radians())),
-            // ("dragon_low.obj",  Vec3::new(0.8, 0.7, 0.4), 1.0, Vec3::new(-0.11, 0.001, -0.42), Mat3::from_rotation_y(-40.0_f32.to_radians())),
             ("sphere.obj", Vec3::new(0.9, 0.7, 0.8), 0.0, Vec3::new(-0.43, 0.001, -0.04), Mat3::IDENTITY),
-            // ("sphere_low.obj", Vec3::new(0.9, 0.7, 0.8), 0.0, Vec3::new(-0.43, 0.001, -0.04), Mat3::IDENTITY),
         ];
         
         for (file_name, color, mat_type, translation, rotation) in models_config {
@@ -71,6 +71,8 @@ impl AppLogic for RayApp {
                 if let Ok(r) = obj_parser::parse_obj_into_vector(&file_data, color, mat_type, &mut scene_polygons) {
                     if !r.is_empty() {
                         let model_slice = &mut scene_polygons[r];
+                        // Сначала вращаем модель, затем переносим,
+                        // и в конце отражаем Z, чтобы согласовать систему координат с камерой.
                         model_slice.transform(rotation);
                         model_slice.translate(translation);
                         model_slice.transform(Mat3::from_diagonal(Vec3::new(1., 1., -1.)));
@@ -79,6 +81,7 @@ impl AppLogic for RayApp {
             } else { log::warn!("Предупреждение: Не удалось прочитать файл {}", path); }
         }
         
+        // Если ни одну модель загрузить не удалось, добавляем один треугольник-заглушку
         if scene_polygons.is_empty() {
             scene_polygons.push(Polygon::new(
                 Vec3::new(-1.0, -1.0, -1.0), Vec3::new( 1.0, -1.0, -1.0),
@@ -87,8 +90,8 @@ impl AppLogic for RayApp {
         }
         
         let polygons_count = scene_polygons.len();
+        // Строим BVH на CPU (binned SAH), затем упакуем дерево в один storage-буфер.
         let bvh_start_time = std::time::Instant::now();
-        // let bvh_tree = BvhNode::new_bvh::<bvh::median_split::MedianSplit>(&mut scene_polygons, 30, 4);
         let bvh_tree = BvhNode::new_bvh::<bvh::binned_sah_split::BinnedSahSplit>(&mut scene_polygons, 30, 4);
         let bvh_duration = bvh_start_time.elapsed();
         let bvh_stats = bvh_tree.collect_stats();
@@ -103,9 +106,9 @@ impl AppLogic for RayApp {
         println!("Полигонов в одном листе:    Мин: {}, Макс: {}, Среднее: {:.2}", bvh_stats.min_poly_in_leaf, bvh_stats.max_poly_in_leaf, bvh_stats.avg_poly_in_leaf);
         println!("==================================================");
 
-        // Конвертируем Полигоны из ray::Polygon в path_splitter::Polygon
+        // Конвертируем CPU-полигоны в GPU-структуры шейдера path_splitter
         let gpu_polygons: Vec<path_splitter::Polygon> = scene_polygons.iter().map(|p| {
-            let src = p.to_gpu(); // Возвращает твой старый ray::Polygon
+            let src = p.to_gpu();
             path_splitter::Polygon {
                 global_to_local: src.global_to_local,
                 normal: src.normal,
@@ -115,7 +118,7 @@ impl AppLogic for RayApp {
             }
         }).collect();
 
-        // Конвертируем BVH из ray::BvhNode в path_splitter::BvhNode
+        // Конвертируем BVH в GPU-структуры шейдера path_splitter
         let gpu_bvh_nodes: Vec<path_splitter::BvhNode> = bvh_tree.to_gpu().into_iter().map(|src| {
             path_splitter::BvhNode {
                 box_max: src.box_max,
@@ -125,7 +128,7 @@ impl AppLogic for RayApp {
             }
         }).collect();
 
-        // --- УПАКОВКА В ENCASE (ИСПОЛЬЗУЕМ path_splitter ТИПЫ) ---
+        // --- УПАКОВКА ДАННЫХ СЦЕНЫ В ENCASE STORAGE-БУФЕРЫ ---
         let mut polygons_encase = encase::StorageBuffer::new(Vec::new());
         polygons_encase.write(&gpu_polygons).unwrap();
         let polygons_buffer = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -150,22 +153,24 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
-        // --- СОЗДАНИЕ PATH DATA BUFFER ---
+        // --- ПРОМЕЖУТОЧНЫЕ БУФЕРЫ ДЛЯ ПЕРВОГО ПРОХОДА (ДЕНОЙЗЕР) ---
+        // Текстура рендера в половине разрешения окна для производительности.
         let render_texture = RenderTexture::new(state, 0.5);
         let (v_width, v_height) = render_texture.virtual_size();
         let pixel_count = (v_width * v_height) as u64;
         
+        // По одному элементу (16 байт) на пиксель для каждого из двух буферов.
         let compact_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Compact Buffer"),
-            size: pixel_count * 16, // 16 это размер структуры
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            size: pixel_count * 16,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
         let center_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Center Buffer"),
-            size: pixel_count * 16, // 16 это размер структуры
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            size: pixel_count * 16,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
@@ -182,12 +187,23 @@ impl AppLogic for RayApp {
             cache: None,
         });
         
+        let compositor_layout = compositor::create_pipeline_layout(&state.device);
+        let compositor_module = compositor::create_shader_module(&state.device);
         let compositor_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Compositor Pipeline"),
-            layout: Some(&compositor::create_pipeline_layout(&state.device)),
-            module: &compositor::create_shader_module(&state.device),
+            layout: Some(&compositor_layout),
+            module: &compositor_module,
+            // main_pass2 — простая сборка кадра без денойзера
             entry_point: Some(compositor::ENTRY_MAIN_PASS2),
-            // entry_point: Some(compositor::ENTRY_MAIN_DENOISE),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let compositor_denoise_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Compositor Denoise Pipeline"),
+            layout: Some(&compositor_layout),
+            module: &compositor_module,
+            // main_denoise — сборка кадра с денойзером
+            entry_point: Some(compositor::ENTRY_MAIN_DENOISE),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -203,7 +219,6 @@ impl AppLogic for RayApp {
         let bind_group_pass1 = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
 
         let bindings2 = compositor::bind_groups::BindGroupLayout0 {
-            uf: uniform_buffer.as_entire_buffer_binding(),
             compact_buffer: compact_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
             output_texture: render_texture.texture_view(),
@@ -221,6 +236,8 @@ impl AppLogic for RayApp {
             texture_mapping,
             path_splitter_pipeline,
             compositor_pipeline,
+            compositor_denoise_pipeline,
+            denoise_enabled: true,
             bind_group_pass1,
             bind_group_pass2,
             uniform_buffer,
@@ -232,7 +249,6 @@ impl AppLogic for RayApp {
             start_time: std::time::Instant::now(),
             aspect,
             pixel_size,
-            polygons_count: polygons_count as u32,
             fps_counter: FrameTimeCounter::new(5.0),
             last_frame_instant: std::time::Instant::now(),
             time_accumulator: 0.0,
@@ -249,17 +265,18 @@ impl AppLogic for RayApp {
         let (v_width, v_height) = self.render_texture.virtual_size();
         let pixel_count = (v_width * v_height) as u64;
 
+        // Пересоздаем промежуточные буферы под новый виртуальный размер текстуры.
         self.compact_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Compact Buffer"),
             size: pixel_count * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
         self.center_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Center Buffer"),
             size: pixel_count * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
@@ -274,7 +291,6 @@ impl AppLogic for RayApp {
         self.bind_group_pass1 = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
 
         let bindings2 = compositor::bind_groups::BindGroupLayout0 {
-            uf: self.uniform_buffer.as_entire_buffer_binding(),
             compact_buffer: self.compact_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
             output_texture: self.render_texture.texture_view(),
@@ -313,6 +329,14 @@ impl AppLogic for RayApp {
                             println!("🖥️ Масштаб рендера: 100%. Разрешение: {}x{}", vw, vh);
                             return true;
                         }
+                        PhysicalKey::Code(KeyCode::F5) => {
+                            self.denoise_enabled = !self.denoise_enabled;
+                            println!(
+                                "🧹 Денойзер: {}",
+                                if self.denoise_enabled { "включён" } else { "выключен" }
+                            );
+                            return true;
+                        }
                         _ => {}
                     }
                 }
@@ -347,7 +371,8 @@ impl AppLogic for RayApp {
 
         let elapsed = self.start_time.elapsed().as_secs_f32();
         
-        // Uniform теперь берем из path_splitter
+        // Формируем uniform-данные кадра: камера, время (для seed генератора)
+        // и параметры трассировки.
         let uniform_data = path_splitter::Uniform {
             time: elapsed,
             aspect: self.aspect,
@@ -356,9 +381,7 @@ impl AppLogic for RayApp {
             camera_zoom: self.camera.zoom(),
             pixel_size: self.pixel_size,
             background_color: Vec3::splat(0.1),
-            polygons_count: self.polygons_count,
             bounces: 4,
-            samples: 1,
         };
 
         let mut byte_buffer = encase::UniformBuffer::new(Vec::new());
@@ -370,7 +393,9 @@ impl AppLogic for RayApp {
         let workgroup_y = (v_height + 15) / 16;
 
         // ==========================================
-        // ШАГ 1: PATH SPLITTER (Сбор данных)
+        // ШАГ 1: PATH SPLITTER — трассировка одного луча на пиксель.
+        // Здесь ищем первую «шумную» поверхность, сохраняем направление,
+        // нормаль, длину пути и цвет в промежуточные буферы.
         // ==========================================
         {
             let mut cpass1 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -380,17 +405,23 @@ impl AppLogic for RayApp {
             cpass1.set_pipeline(&self.path_splitter_pipeline);
             path_splitter::set_bind_groups(&mut cpass1, &self.bind_group_pass1);
             cpass1.dispatch_workgroups(workgroup_x, workgroup_y, 1);
-        } // <-- Завершение скобки создает неявный барьер синхронизации!
+        } // Завершение compute-пасса создает барьер: данные готовы ко второму проходу.
 
         // ==========================================
-        // ШАГ 2: COMPOSITOR (Сборка изображения)
+        // ШАГ 2: COMPOSITOR — сборка финального цвета из буферов
+        // (фильтрация соседей и tonemapping).
         // ==========================================
         {
             let mut cpass2 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Pass 2: Compositor"),
                 timestamp_writes: None,
             });
-            cpass2.set_pipeline(&self.compositor_pipeline);
+            let pipeline = if self.denoise_enabled {
+                &self.compositor_denoise_pipeline
+            } else {
+                &self.compositor_pipeline
+            };
+            cpass2.set_pipeline(pipeline);
             compositor::set_bind_groups(&mut cpass2, &self.bind_group_pass2);
             cpass2.dispatch_workgroups(workgroup_x, workgroup_y, 1);
         }

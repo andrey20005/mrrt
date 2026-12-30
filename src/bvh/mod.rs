@@ -1,9 +1,8 @@
 use std::ops::Range;
 use glam::Vec3;
 use crate::polygon::Polygon;
-use crate::shaders::ray as ray_gpu;
+use crate::shaders::path_splitter as gpu;
 
-pub mod sah_split;
 pub mod binned_sah_split;
 pub mod median_split;
 
@@ -38,6 +37,8 @@ pub trait Splitter: Sized + Send + Sync {
     fn split(&mut self, polygons: &mut [Polygon], bounds_min: Vec3, bounds_max: Vec3) -> (usize, Self, Self);
 }
 
+/// Минимальный размер среза, для которого имеет смысл распараллеливать построение
+/// через rayon (иначе накладные расходы потоков больше выигрыша).
 const RAYON_THRESHOLD: usize = 5_000;
 
 impl BvhNode {
@@ -61,7 +62,9 @@ impl BvhNode {
         }
     }
 
-    /// Рекурсивно строит BVH-дерево по медиане вдоль самой длинной оси контейнера, с поддержкой многопоточности.
+    /// Строит BVH-дерево выбранной стратегией разбиения (S: Splitter).
+    /// `max_layers` ограничивает глубину, `max_polygons` — максимальное число
+    /// полигонов в листе.
     pub fn new_bvh<S: Splitter + Send + Sync>(
         polygons: &mut [Polygon],
         max_layers: usize,
@@ -127,22 +130,24 @@ impl BvhNode {
         }
     }
 
-    /// Превращает древовидную структуру в плоский массив для буфера видеокарты.
-    /// Забирает дерево по значению (self), полностью разбирая его в процессе.
-    pub fn to_gpu(self) -> Vec<ray_gpu::BvhNode> {
+    /// Превращает дерево в плоский массив для storage-буфера GPU.
+    /// Порядок обхода: родитель, затем левое поддерево, затем правое.
+    /// Левый ребенок всегда лежит по индексу `parent + 1`, правый — по адресу,
+    /// записанному в `sec_child_or_first_poly`.
+    pub fn to_gpu(self) -> Vec<gpu::BvhNode> {
         let mut gpu_nodes = Vec::new();
         Self::push_me_and_my_children(self, &mut gpu_nodes);
         gpu_nodes
     }
 
-    /// Рекурсивный метод сборки плоского массива.
-    /// Метод забирает владение узлом (node) и уничтожает указатель Box, вытаскивая данные наружу.
-    fn push_me_and_my_children(node: Self, gpu_nodes: &mut Vec<ray_gpu::BvhNode>) -> usize {
+    /// Рекурсивно добавляет узел и всех его потомков в плоский массив.
+    /// Возвращает индекс, под которым был записан переданный узел.
+    fn push_me_and_my_children(node: Self, gpu_nodes: &mut Vec<gpu::BvhNode>) -> usize {
         // Запоминаем индекс, куда мы положим текущего родителя
         let my_index = gpu_nodes.len();
 
-        // Создаем временную дефолтную GPU-ноду и сразу пушим её, чтобы занять место в векторе
-        let dummy_box = ray_gpu::BvhNode {
+        // Создаем временную GPU-ноду и сразу пушим её, чтобы занять место в векторе
+        let dummy_box = gpu::BvhNode {
             box_max: node.max,
             box_min: node.min,
             sec_child_or_first_poly: 0,
@@ -161,21 +166,22 @@ impl BvhNode {
             let left_child = *node.first_child.unwrap();
             let right_child = *node.second_child.unwrap();
 
-            // По вашей логике: левый (первый) ребенок ВСЕГДА ложится в массив сразу следующим:
+            // Левый (первый) ребенок всегда ложится в массив сразу следующим:
             let left_idx = Self::push_me_and_my_children(left_child, gpu_nodes);
             assert_eq!(left_idx, my_index + 1, "Левый ребенок должен лежать строго на +1");
 
             // Правый ребенок уходит вглубь вектора. Метод вернет его итоговый индекс
             let right_idx = Self::push_me_and_my_children(right_child, gpu_nodes);
 
-            // Записываем во внутреннюю ноду отрицательный маркер и адрес правого ребенка
-            gpu_nodes[my_index].poly_count = -1; // Маркер, что это внутренняя нода
+            // Для внутренней ноды poly_count = -1, а в поле адреса — индекс правого ребенка
+            gpu_nodes[my_index].poly_count = -1;
             gpu_nodes[my_index].sec_child_or_first_poly = right_idx as i32;
         }
 
         my_index
     }
 
+    /// Собирает статистику по листьям дерева (для вывода в консоль при старте).
     pub fn collect_stats(&self) -> BvhStats {
         let mut total_leaves = 0;
         let mut min_poly_in_leaf = u32::MAX;
@@ -185,7 +191,7 @@ impl BvhNode {
         let mut max_depth = 0;
         let mut sum_depths = 0u64;
 
-        // Встроенная лямбда-функция (замыкание) для рекурсивного обхода без лишних структур
+        // Рекурсивный обход дерева со сбором метрик в изменяемые счётчики
         fn walk(
             node: &BvhNode, 
             depth: u32,

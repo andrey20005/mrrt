@@ -4,7 +4,6 @@ pub mod bind_groups {
     pub struct BindGroup0(wgpu::BindGroup);
     #[derive(Debug)]
     pub struct BindGroupLayout0<'a> {
-        pub uf: wgpu::BufferBinding<'a>,
         pub compact_buffer: wgpu::BufferBinding<'a>,
         pub center_buffer: wgpu::BufferBinding<'a>,
         pub output_texture: &'a wgpu::TextureView,
@@ -12,16 +11,6 @@ pub mod bind_groups {
     const LAYOUT_DESCRIPTOR0: wgpu::BindGroupLayoutDescriptor = wgpu::BindGroupLayoutDescriptor {
         label: Some("LayoutDescriptor0"),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::NONE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
             wgpu::BindGroupLayoutEntry {
                 binding: 4,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -63,10 +52,6 @@ pub mod bind_groups {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 layout: &bind_group_layout,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(bindings.uf),
-                    },
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::Buffer(bindings.compact_buffer),
@@ -162,20 +147,6 @@ pub const ENTRY_MAIN_PASS2: &str = "main_pass2";
 pub struct NeighborDataCompact {
     pub light_and_noisy: [half::f16; 4],
     pub dir_and_length: [half::f16; 4],
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]
-pub struct Uniform {
-    pub time: f32,
-    pub aspect: glam::Vec2,
-    pub camera_mat: glam::Mat3,
-    pub camera_pos: glam::Vec3,
-    pub camera_zoom: f32,
-    pub pixel_size: f32,
-    pub background_color: glam::Vec3,
-    pub polygons_count: u32,
-    pub bounces: u32,
-    pub samples: u32,
 }
 pub trait SetBindGroup {
     fn set_bind_group(

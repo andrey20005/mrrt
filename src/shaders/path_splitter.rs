@@ -206,9 +206,7 @@ pub struct Uniform {
     pub camera_zoom: f32,
     pub pixel_size: f32,
     pub background_color: glam::Vec3,
-    pub polygons_count: u32,
     pub bounces: u32,
-    pub samples: u32,
 }
 pub trait SetBindGroup {
     fn set_bind_group(

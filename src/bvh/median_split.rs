@@ -2,6 +2,8 @@ use glam::Vec3;
 use crate::polygon::Polygon;
 use super::Splitter;
 
+/// Простая стратегия: делит полигоны пополам по медиане центров
+/// вдоль самой длинной оси ограничивающего бокса.
 pub struct MedianSplit;
 
 impl Splitter for MedianSplit {

@@ -1,5 +1,5 @@
 use glam::{Mat3, Vec3};
-use crate::shaders::ray as ray_gpu; // Доступ к сгенерированной wgsl_to_wgpu структуре Polygon
+use crate::shaders::path_splitter as gpu; // Сгенерированная wgsl_to_wgpu структура Polygon
 
 /// Тяжелая CPU-структура полигона для логики, парсинга и построения BVH
 #[derive(Debug, Clone)]
@@ -62,24 +62,23 @@ impl Polygon {
         self.global_to_local = local_to_global.inverse();
     }
 
-    /// Конвертирует тяжелый CPU полигон в ультра-компактный GPU вариант для WebGPU Storage буфера
-    pub fn to_gpu(&self) -> ray_gpu::Polygon {
-        ray_gpu::Polygon {
+    /// Конвертирует тяжелый CPU-полигон в компактный GPU-вариант для storage-буфера
+    pub fn to_gpu(&self) -> gpu::Polygon {
+        gpu::Polygon {
             global_to_local: self.global_to_local,
             normal: self.normal,
-            origin: self.v1, // Берем первую вершину как точку отсчета пространства
+            origin: self.v1, // Первая вершина треугольника — точка отсчета локального пространства
             color: self.color,
             t: self.t,
         }
     }
 }
 
-// --- ТРЕЙТ РАСШИРЕНИЯ ДЛЯ УДОБНОГО СИНТАКСИСА СРЕЗОВ ---
-
+/// Вспомогательные операции над срезами полигонов для расстановки моделей на сцене.
 pub trait PolygonSliceExt {
-    /// Сдвигает все полигоны в срезе на вектор сдвига
+    /// Сдвигает все полигоны в срезе на вектор смещения
     fn translate(&mut self, offset: Vec3);
-    /// Трансформирует все полигоны в срезе с помощью матрицы 4х4
+    /// Поворачивает/масштабирует все полигоны в срезе матрицей 3x3
     fn transform(&mut self, matrix: Mat3);
 }
 
@@ -98,7 +97,7 @@ impl PolygonSliceExt for [Polygon] {
 
     fn transform(&mut self, matrix: Mat3) {
         for poly in self.iter_mut() {
-            // Умножаем Vec3 на Mat4 (с учетом четвертой компоненты w = 1.0 для корректного переноса)
+            // Применяем линейное преобразование к каждой вершине треугольника
             poly.v1 = matrix * poly.v1;
             poly.v2 = matrix * poly.v2;
             poly.v3 = matrix * poly.v3;

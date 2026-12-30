@@ -2,8 +2,11 @@ use glam::Vec3;
 use crate::polygon::Polygon;
 use super::Splitter;
 
+/// Число бинов, на которые делится ось при поиске разреза SAH.
 const BIN_COUNT: usize = 64;
 
+/// Стратегия разбиения BVH по Surface Area Heuristic с бинированием:
+/// строит гистограмму центров полигонов и ищет разрез с минимальной стоимостью.
 pub struct BinnedSahSplit;
 
 impl Splitter for BinnedSahSplit {

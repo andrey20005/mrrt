@@ -1,24 +1,24 @@
+// Первый проход трассировки: ищет на луче первую шумную поверхность
+// и складывает данные для денойзера во второй проход.
 enable f16;
 
 struct Uniform {
-    // секунд с начала работы программы
+    // время с начала работы программы (используется как seed для RNG)
     time: f32,
-    // просто коэффициенты для вывода правильного uv
+    // коэффициенты для перевода экранных координат в корректный uv
     aspect: vec2f,
-    // вращение камеры
+    // матрица вращения камеры
     camera_mat: mat3x3f,
-    // матрица для вращения камеры
+    // позиция камеры в мире
     camera_pos: vec3f,
-    // чем больше значения тем больше зум
+    // чем больше значение, тем больше зум
     camera_zoom: f32,
-    // размер пикселя относительно uv, считать как 2 / min(колич. пикс. по высоте, колич. пикс. по ширине)
+    // размер пикселя относительно uv: 2 / min(ширина, высота)
     pixel_size: f32,
-    // свет фона
+    // цвет фона (свет окружения)
     background_color: vec3f,
-    polygons_count: u32,
+    // максимальное число отскоков луча
     bounces: u32,
-    samples: u32,
-    // graphics_mode: u32
 }
 @binding(0) @group(0) var<uniform> uf: Uniform;
 
@@ -52,33 +52,31 @@ struct BvhNode {
 }
 @binding(2) @group(0) var<storage, read> bvh: array<BvhNode>;
 
+// Компактные данные пути для денойзера (ровно 16 байт на пиксель).
 struct NeighborDataCompact {
-    light_and_noisy: vec4<f16>, // x: reflected_light.r, y: reflected_light.g, z: reflected_light.b, w: has_noisy
-    dir_and_length: vec4<f16>,  // x: hit_dir.x, y: hit_dir.y, z: hit_dir.z, w: path_length
+    light_and_noisy: vec4<f16>, // xyz: reflected_light, w: has_noisy (1 — шумный путь, -1 — чистый)
+    dir_and_length: vec4<f16>,  // xyz: hit_dir, w: path_length
 }
 @binding(4) @group(0) var<storage, read_write> compact_buffer: array<NeighborDataCompact>;
 
+// Данные об освещаемой точке (нормаль, материал, поглощающий цвет).
 struct CenterData {
-    normal_and_mat: vec4<f16>,  // x: hit_normal.x, y: hit_normal.y, z: hit_normal.z, w: hit_mat_type
-    color_and_pad: vec4<f16>,   // x: color.r, y: color.g, z: color.b, w: 0.0 (паддинг для кратности)
+    normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
+    color_and_pad: vec4<f16>,   // xyz: color, w: 0.0 (паддинг для кратности 16 байт)
 }
 @binding(5) @group(0) var<storage, read_write> center_buffer: array<CenterData>;
 
-// Выходная текстура нужна только для получения dimensions
+// Выходная текстура первому проходу не нужна, кроме как источник dimensions.
 @binding(3) @group(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
 
-// случайность
+// --- ГЕНЕРАТОР СЛУЧАЙНЫХ ЧИСЕЛ (PCG-подобный хэш) ---
 var<private> rng_state: u32;
 fn hash_u32(seed: u32) -> u32 {
     let word = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
     return (word >> 22u) ^ word;
 }
-fn hash_f32(seed: u32) -> f32 { return f32(hash_u32(seed)) / 4294967295.0; }
 fn new_seed(a: vec4<u32>) -> u32 {
     return hash_u32(hash_u32(hash_u32(hash_u32(a.x) + a.y) + a.z) + a.w);
-}
-fn new_seed_f32(a: vec4f) -> u32 {
-    return new_seed(vec4<u32>(bitcast<u32>(a.x), bitcast<u32>(a.y), bitcast<u32>(a.z), bitcast<u32>(a.w)));
 }
 fn random_u32() -> u32 {
     let old_state = rng_state;
@@ -98,14 +96,10 @@ fn rand3d_cosine_hemisphere(n: vec3f) -> vec3f {
 }
 
 // --- ЛОГИКА РЕЙТРЕЙСИНГА ---
-// обработка цвета
-fn ton_mapping(x: vec3f) -> vec3f {
-    return x * 1.2 / (x + vec3f(1.0));
-}
 
-// var<private> poly_intersect_count: i32 = 0;
+// Пересечение луча с треугольником в локальном пространстве полигона.
+// max_dist позволяет сразу отбросить пересечения дальше уже найденного.
 fn poly_intersect(ro: vec3f, rd: vec3f, poly: Polygon, max_dist: f32) -> f32 {
-    // poly_intersect_count++;
     // Предвычисляем разность для оптимизации
     let ro_offset = ro - poly.origin;
     // Трансформируем в локальное пространство треугольника
@@ -124,12 +118,11 @@ fn poly_intersect(ro: vec3f, rd: vec3f, poly: Polygon, max_dist: f32) -> f32 {
     if (p.x >= 0.0 && p.y >= 0.0 && (p.x + p.y) <= 1.0) { return t; }
     return -1.0;
 }
-// var<private> box_intersect_count: i32 = 0;
+// Пересечение луча с AABB (slab-метод). Возвращает расстояние входа или -1.
 fn box_intersect(
     box_min: vec3<f32>, box_max: vec3<f32>,
     ro_inv_dir: vec3<f32>, inv_dir: vec3<f32>
 ) -> f32 {
-    // box_intersect_count++;
     // Использование FMA (Fused Multiply-Add) вместо (box_min - ro) * inv_dir
     // для максимальной скорости выполнения на GPU.
     let t0 = box_min * inv_dir + ro_inv_dir;
@@ -261,12 +254,12 @@ fn reflect_ray(ro: vec3f, rd: vec3f, rayHit: RayHit) -> RayReflection {
             terminal = true;
         }
         else if (t == 0.0 || (-0.001 < t && t < 0.05)) {
-            // Режим 0: Идеальное зеркало
+            // Режим 0: Идеальное зеркало (малые значения t тоже считаем зеркалом)
             hit_color = poly.color;
             newRd = reflect(rd, normal);
             terminal = false;
         }
-        else if (t == 1.0  || (9.95 < t && t < 1.001)) {
+        else if (t == 1.0) {
             // Режим 1: Идеально матовая поверхность
             hit_color = poly.color;
             newRd = rand3d_cosine_hemisphere(normal);
@@ -304,16 +297,14 @@ fn smart_reflect_ray(ro: vec3f, rd: vec3f, rayHit: RayHit) -> RayReflection {
             var normal = poly.normal;
             if (dot(rd, poly.normal) > 0.0) { normal = -poly.normal; }
             let newRo = ro + rd * rayHit.dist + normal * 0.0001;
-            if (t == 1.0  || (9.95 < t && t < 1.001)) {
-                // Режим 1: Идеально матовая поверхность
-
-                // нужно придумать более интерестный способ генерировать направление
-                // напимер можно силой направлять луч к испочнику света
+            if (t == 1.0) {
+                // Режим 1: идеально матовая поверхность — косинусный hemisphere sampling
                 newRd = rand3d_cosine_hemisphere(normal);
             } else {
+                // Смешиваем диффузное и зеркальное направления по t
                 let diffuse = rand3d_cosine_hemisphere(normal);
                 let specular = reflect(rd, normal);
-                newRd = normalize(mix(specular, diffuse, poly.t)); // и тут что-то придумать
+                newRd = normalize(mix(specular, diffuse, poly.t));
             }
             return RayReflection(poly.color, false, newRo, newRd);
         }
@@ -420,7 +411,8 @@ fn trace_ray_split(ro_in: vec3f, rd_in: vec3f) -> TraceData {
     return data;
 }
 
-// --- ШЕЙДЕР 1: СБОР ДАННЫХ (1 СЭМПЛ) ---
+// --- ШЕЙДЕР 1: СБОР ДАННЫХ (1 СЭМПЛ НА ПИКСЕЛЬ) ---
+// Запускается по одному разу на пиксель виртуальной текстуры.
 @compute @workgroup_size(16, 16)
 fn main_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let dimensions = textureDimensions(output_texture);

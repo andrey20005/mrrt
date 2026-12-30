@@ -31,6 +31,7 @@ pub trait AppLogic: Sized {
     );
 }
 
+/// Общее состояние окна, поверхности и GPU-устройства, доступное прикладной логике.
 pub struct AppState {
     pub instance: wgpu::Instance,
     pub device: wgpu::Device,
@@ -49,7 +50,7 @@ impl AppState {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            // Request compatibility with the sRGB-format texture view we‘re going to create later.
+            // Позволяет позже создать sRGB-представление (view) той же поверхности.
             view_formats: vec![self.surface_format.add_srgb_suffix()],
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             width: self.size.width,
@@ -78,7 +79,7 @@ impl<T: AppLogic> App<T> {
 
 impl<T: AppLogic> ApplicationHandler for App<T> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Create window object
+        // Создаём окно и запрашиваем у системы GPU-адаптер с поддержкой шейдеров.
         let window = Arc::new(
             event_loop
                 .create_window(Window::default_attributes())
@@ -97,6 +98,7 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: None,
+                    // f16 нужен для компактных буферов денойзера
                     required_features: wgpu::Features::SHADER_F16,
                     ..Default::default()
                 })
@@ -123,6 +125,8 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
             is_configured: false,
         };
 
+        // Логика инициализируется до конфигурации поверхности; сама поверхность
+        // при этом уже создана и доступна через AppState.
         let logic = T::new(&state);
         state.configure_surface();
 
@@ -149,6 +153,7 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => {
+                // Непрерывный рендер: запрашиваем следующий кадр сразу
                 window.request_redraw();
                 if !state.is_configured {
                     return;
@@ -181,8 +186,7 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
                     surface_texture
                         .texture
                         .create_view(&wgpu::TextureViewDescriptor {
-                            // Without add_srgb_suffix() the image we will be working with
-                            // might not be "gamma correct".
+                            // sRGB-представление нужно, чтобы цвета были гамма-корректными
                             format: Some(state.surface_format.add_srgb_suffix()),
                             ..Default::default()
                         });
@@ -192,18 +196,16 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
                 // Она сама запишет в encoder нужные команды (RenderPass/ComputePass).
                 logic.render(state, &texture_view, &mut encoder);
 
-                // Submit the command in the queue to execute
+                // Отправляем команды в очередь и показываем готовый кадр
                 state.queue.submit([encoder.finish()]);
                 state.window.pre_present_notify();
                 state.queue.present(surface_texture);
 
-                // Emits a new redraw requested event.
-                // state.window.request_redraw();
                 window.request_redraw();
             }
             WindowEvent::Resized(size) => {
-                // Reconfigures the size of the surface. We do not re-render
-                // here as this event is always followed up by redraw request.
+                // Пересоздаём конфигурацию поверхности и сообщаем логике новый размер.
+                // Отрисовка произойдёт на ближайшем RedrawRequested.
                 state.size = size;
                 state.configure_surface();
                 logic.resize(state, size);
@@ -221,8 +223,7 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
         if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             if let Some(ref mut logic) = self.logic {
                 let state = self.state.as_mut().unwrap();
-                // Перенаправляем дельту движения мыши в нашу камеру, если она там есть!
-                // (Для этого мы добавим метод handle_mouse_motion в ваш трейт AppLogic)
+                // Перенаправляем дельту движения мыши в логику (используется камерой)
                 logic.handle_mouse_motion(state, dx, dy);
             }
         }

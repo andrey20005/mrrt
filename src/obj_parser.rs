@@ -10,9 +10,9 @@ pub fn parse_obj_into_vector(
     color: Vec3,
     material_type: f32,
     destination: &mut Vec<Polygon>,
-) -> Result<Range<usize>> { // ИСПРАВЛЕНО: Теперь возвращаем Range<usize>
-    // Запоминаем стартовый индекс как usize
-    let start_index = destination.len(); 
+) -> Result<Range<usize>> {
+    // Запоминаем стартовый индекс, чтобы вернуть диапазон добавленных полигонов
+    let start_index = destination.len();
 
     let mut vertices: Vec<Vec3> = Vec::new();
 
@@ -38,6 +38,7 @@ pub fn parse_obj_into_vector(
                 vertices.push(Vec3::new(x, y, z));
             }
             Some("f") => {
+                // Грань треугольная или многоугольная: веером разбиваем её на треугольники
                 let mut face_indices = Vec::new();
                 for part in parts {
                     let idx_str = part.split('/').next().unwrap_or("0");
@@ -80,8 +81,6 @@ pub fn parse_obj_into_vector(
         }
     }
 
-    let end_index = destination.len();
-    
-    // Возвращаем чистый диапазон usize
-    Ok(start_index..end_index)
+    // Возвращаем диапазон, в котором лежат полигоны этой модели
+    Ok(start_index..destination.len())
 }

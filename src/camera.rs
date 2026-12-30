@@ -82,11 +82,6 @@ impl Camera {
                 true
             }
 
-            // Отслеживаем движение мыши для поворота камеры
-            WindowEvent::CursorMoved { .. } => {
-                false
-            }
-
             // Отслеживаем прокрутку колесика для ЗУМА
             WindowEvent::MouseWheel { delta, .. } => {
                 let scroll_delta = match delta {
@@ -116,7 +111,8 @@ impl Camera {
         }
     }
 
-    /// Метод для плавного перемещения мыши (вызывается из system.rs при DeviceEvent::MouseMotion)
+    /// Поворот камеры при движении мыши с зажатой ЛКМ
+    /// (вызывается из App при DeviceEvent::MouseMotion).
     pub fn handle_mouse_motion(&mut self, dx: f64, dy: f64) {
         if self.is_lkm_pressed {
             // Сдвиг мыши по горизонтали (dx) меняет долготу (Yaw)
