@@ -134,7 +134,7 @@ fn main_denoise(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // x,y,z = накопленный цвет * вес, w = сумма весов
     var bins = array<vec4f, DIR_COUNT>(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
 
-    const radius = 5;
+    const radius = 2;
     const radius_div = 1 / f32(radius * 4);
     for (var dy = -radius; dy <= radius; dy = dy + 1) {
         for (var dx = -radius; dx <= radius; dx = dx + 1) {

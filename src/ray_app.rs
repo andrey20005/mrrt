@@ -59,7 +59,7 @@ impl AppLogic for RayApp {
             ("cornell_box_lamp.obj",             Vec3::new(1.0, 1.0, 1.0) * 5., -2.0, Vec3::ZERO, Mat3::from_diagonal(Vec3::new(2., 1., 2.))),
             ("suzanne.obj", Vec3::new(0.9, 0.9, 0.9), 1.0, Vec3::new(0.35, 0.001, 0.51), Mat3::IDENTITY),
             // ("suzanne_low.obj", Vec3::new(0.9, 0.9, 0.9), 1.0, Vec3::new(0.35, 0.001, 0.51), Mat3::IDENTITY),
-            ("dragon.obj",  Vec3::new(0.8, 0.7, 0.4), 1.0, Vec3::new(-0.11, 0.001, -0.42), Mat3::from_rotation_y(-40.0_f32.to_radians())),
+            ("dragon.obj",  Vec3::new(0.95, 0.85, 0.2), 0.5, Vec3::new(-0.11, 0.001, -0.42), Mat3::from_rotation_y(-40.0_f32.to_radians())),
             // ("dragon_low.obj",  Vec3::new(0.8, 0.7, 0.4), 1.0, Vec3::new(-0.11, 0.001, -0.42), Mat3::from_rotation_y(-40.0_f32.to_radians())),
             ("sphere.obj", Vec3::new(0.9, 0.7, 0.8), 0.0, Vec3::new(-0.43, 0.001, -0.04), Mat3::IDENTITY),
             // ("sphere_low.obj", Vec3::new(0.9, 0.7, 0.8), 0.0, Vec3::new(-0.43, 0.001, -0.04), Mat3::IDENTITY),
@@ -88,7 +88,8 @@ impl AppLogic for RayApp {
         
         let polygons_count = scene_polygons.len();
         let bvh_start_time = std::time::Instant::now();
-        let bvh_tree = BvhNode::new_bvh::<bvh::binned_sah_split::BinnedSahSplit>(&mut scene_polygons, 25, 4);
+        // let bvh_tree = BvhNode::new_bvh::<bvh::median_split::MedianSplit>(&mut scene_polygons, 30, 4);
+        let bvh_tree = BvhNode::new_bvh::<bvh::binned_sah_split::BinnedSahSplit>(&mut scene_polygons, 30, 4);
         let bvh_duration = bvh_start_time.elapsed();
         let bvh_stats = bvh_tree.collect_stats();
         println!("==================================================");

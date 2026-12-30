@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
 use winit::{
-    application::ApplicationHandler, dpi::PhysicalSize, event::WindowEvent, event_loop::{ActiveEventLoop}, window::{Window, WindowId},
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::WindowEvent,
+    event_loop::ActiveEventLoop,
+    window::{Window, WindowId},
 };
 
 pub trait AppLogic: Sized {
@@ -13,26 +17,28 @@ pub trait AppLogic: Sized {
 
     /// Обработка ввода и системных событий окна (движение мыши, клавиатура и т.д.)
     /// Возвращает bool: true, если событие перехвачено вашей логикой и winit не должен обрабатывать его дальше
-    fn handle_input(&mut self, _state: &AppState, _event: &WindowEvent) -> bool { false }
+    fn handle_input(&mut self, _state: &AppState, _event: &WindowEvent) -> bool {
+        false
+    }
     fn handle_mouse_motion(&mut self, _state: &AppState, _dx: f64, _dy: f64) {}
 
     /// Отрисовка кадра на GPU
     fn render(
-        &mut     self, 
-        state:   &AppState, 
-        view:    &wgpu::TextureView, 
+        &mut self,
+        state: &AppState,
+        view: &wgpu::TextureView,
         encoder: &mut wgpu::CommandEncoder,
     );
 }
 
 pub struct AppState {
-    pub instance:        wgpu::Instance,
-    pub device:          wgpu::Device,
-    pub queue:           wgpu::Queue,
-    pub window:          Arc<Window>,
-    pub surface:         wgpu::Surface<'static>,
-    pub surface_format:  wgpu::TextureFormat,
-    pub size:            winit::dpi::PhysicalSize<u32>,
+    pub instance: wgpu::Instance,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub window: Arc<Window>,
+    pub surface: wgpu::Surface<'static>,
+    pub surface_format: wgpu::TextureFormat,
+    pub size: winit::dpi::PhysicalSize<u32>,
 
     is_configured: bool,
 }
@@ -63,7 +69,10 @@ pub struct App<T: AppLogic> {
 
 impl<T: AppLogic> App<T> {
     pub fn new() -> Self {
-        Self { state: None, logic: None }
+        Self {
+            state: None,
+            logic: None,
+        }
     }
 }
 
@@ -88,7 +97,7 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: None,
-                    required_features: wgpu::Features::SHADER_F16, 
+                    required_features: wgpu::Features::SHADER_F16,
                     ..Default::default()
                 })
                 .await
@@ -97,26 +106,26 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
         });
 
         let size = window.inner_size();
-        
+
         let surface = instance.create_surface(window.clone()).unwrap();
         let cap = surface.get_capabilities(&adapter);
         let surface_format = cap.formats[0];
 
-        let mut state = AppState{ 
-            instance, 
-            device, 
-            queue, 
-            window: window.clone(), 
-            surface, 
-            surface_format, 
-            size, 
+        let mut state = AppState {
+            instance,
+            device,
+            queue,
+            window: window.clone(),
+            surface,
+            surface_format,
+            size,
 
-            is_configured: false, 
+            is_configured: false,
         };
 
         let logic = T::new(&state);
         state.configure_surface();
-        
+
         self.logic = Some(logic);
         self.state = Some(state);
     }
@@ -127,7 +136,7 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
         let state = self.state.as_mut().unwrap();
         let logic = self.logic.as_mut().unwrap();
 
-        // Сначала отдаем ввод в прикладную логику. 
+        // Сначала отдаем ввод в прикладную логику.
         // Если метод вернул true — прерываем выполнение и игнорируем системные события.
         if logic.handle_input(state, &event) {
             state.window.request_redraw();
@@ -141,11 +150,14 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
             }
             WindowEvent::RedrawRequested => {
                 window.request_redraw();
-                if !state.is_configured { return; }
+                if !state.is_configured {
+                    return;
+                }
 
                 let surface_texture = match state.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(texture) => texture,
-                    wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => return,
+                    wgpu::CurrentSurfaceTexture::Occluded
+                    | wgpu::CurrentSurfaceTexture::Timeout => return,
                     wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
                         drop(texture);
                         state.configure_surface();
@@ -159,22 +171,24 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
                         unreachable!("No error scope registered, so validation errors will panic")
                     }
                     wgpu::CurrentSurfaceTexture::Lost => {
-                        state.surface = state.instance.create_surface(state.window.clone()).unwrap();
+                        state.surface =
+                            state.instance.create_surface(state.window.clone()).unwrap();
                         state.configure_surface();
                         return;
                     }
                 };
-                let texture_view = surface_texture
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor {
-                        // Without add_srgb_suffix() the image we will be working with
-                        // might not be "gamma correct".
-                        format: Some(state.surface_format.add_srgb_suffix()),
-                        ..Default::default()
-                    });
+                let texture_view =
+                    surface_texture
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor {
+                            // Without add_srgb_suffix() the image we will be working with
+                            // might not be "gamma correct".
+                            format: Some(state.surface_format.add_srgb_suffix()),
+                            ..Default::default()
+                        });
                 let mut encoder = state.device.create_command_encoder(&Default::default());
-                
-                // Отдаем управление прикладной логике. 
+
+                // Отдаем управление прикладной логике.
                 // Она сама запишет в encoder нужные команды (RenderPass/ComputePass).
                 logic.render(state, &texture_view, &mut encoder);
 
@@ -199,10 +213,10 @@ impl<T: AppLogic> ApplicationHandler for App<T> {
     }
 
     fn device_event(
-        &mut         self,
+        &mut self,
         _event_loop: &winit::event_loop::ActiveEventLoop,
-        _device_id:  winit::event::DeviceId,
-        event:       winit::event::DeviceEvent,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
     ) {
         if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             if let Some(ref mut logic) = self.logic {

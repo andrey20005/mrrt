@@ -103,42 +103,51 @@ fn ton_mapping(x: vec3f) -> vec3f {
     return x * 1.2 / (x + vec3f(1.0));
 }
 
-var<private> poly_intersect_count: i32 = 0;
-fn poly_intersect(ro: vec3f, rd: vec3f, poly: Polygon) -> f32 {
-    poly_intersect_count++;
-    // if (dot(rd, poly.normal) >= 0.0) { return -1.0; }
-    let local_ro = poly.global_to_local * (ro - poly.origin);
+// var<private> poly_intersect_count: i32 = 0;
+fn poly_intersect(ro: vec3f, rd: vec3f, poly: Polygon, max_dist: f32) -> f32 {
+    // poly_intersect_count++;
+    // Предвычисляем разность для оптимизации
+    let ro_offset = ro - poly.origin;
+    // Трансформируем в локальное пространство треугольника
+    let local_ro = poly.global_to_local * ro_offset;
     let local_rd = poly.global_to_local * rd;
+    // Проверка параллельности плоскости треугольника
     if (abs(local_rd.z) < 0.00001) { return -1.0; }
+    // Вычисляем расстояние до пересечения с плоскостью
     let t = -local_ro.z / local_rd.z;
-    if (t < 0.0) { return -1.0; }
+    // EARLY EXIT: если пересечение за спиной или дальше текущего минимума
+    if (t < 0.0 || t >= max_dist) { return -1.0; }
+    // Вычисляем точку пересечения в локальных координатах
     let p = local_ro + local_rd * t;
-    if (p.x >= 0.0 && p.y >= 0.0 && (p.x + p.y) <= 1.0) {
-        return t;
-    }
+    // Проверка барицентрических координат (оптимизированная)
+    // Треугольник с вершинами (0,0,0), (1,0,0), (0,1,0)
+    if (p.x >= 0.0 && p.y >= 0.0 && (p.x + p.y) <= 1.0) { return t; }
     return -1.0;
 }
-
-var<private> box_intersect_count: i32 = 0;
+// var<private> box_intersect_count: i32 = 0;
 fn box_intersect(
     box_min: vec3<f32>, box_max: vec3<f32>,
-    ro: vec3<f32>, inv_dir: vec3<f32>
+    ro_inv_dir: vec3<f32>, inv_dir: vec3<f32>
 ) -> f32 {
-    box_intersect_count++;
-    let t0 = (box_min - ro) * inv_dir;
-    let t1 = (box_max - ro) * inv_dir;
+    // box_intersect_count++;
+    // Использование FMA (Fused Multiply-Add) вместо (box_min - ro) * inv_dir
+    // для максимальной скорости выполнения на GPU.
+    let t0 = box_min * inv_dir + ro_inv_dir;
+    let t1 = box_max * inv_dir + ro_inv_dir;
     let tmin_v = min(t0, t1);
     let tmax_v = max(t0, t1);
     let t_near = max(max(tmin_v.x, tmin_v.y), tmin_v.z);
     let t_far  = min(min(tmax_v.x, tmax_v.y), tmax_v.z);
     let hit = t_near <= t_far && t_far >= 0.0;
+    
+    // Branchless return
     return select(-1.0, max(0.0, t_near), hit);
 }
 fn get_inv_dir(rd: vec3<f32>) -> vec3<f32> {
-    let eps = 1e-6;
-    let sx = select(rd.x, sign(rd.x) * eps, rd.x == 0.0);
-    let sy = select(rd.y, sign(rd.y) * eps, rd.y == 0.0);
-    let sz = select(rd.z, sign(rd.z) * eps, rd.z == 0.0);
+    let eps = 1e-5;
+    let sx = select(rd.x, eps, abs(rd.x) < eps);
+    let sy = select(rd.y, eps, abs(rd.y) < eps);
+    let sz = select(rd.z, eps, abs(rd.z) < eps);
     return vec3<f32>(1.0 / sx, 1.0 / sy, 1.0 / sz);
 }
 
@@ -150,70 +159,71 @@ fn cast_ray(ro: vec3f, rd: vec3f) -> RayHit {
     var min_dist = 1000000.0;
     var hit_poly_idx: i32 = -1;
 
-    // --- НАЧАЛО ОБХОДА BVH ---
     let inv_dir = get_inv_dir(rd);
-    var stack: array<i32, 32>;
-    var stack_ptr: i32 = 0;
-    var currentNodeIdx: i32 = 0;
-    var keep_running = true;
-    var node: BvhNode;
+    let ro_inv_dir = -ro * inv_dir; 
 
-    while (keep_running) {
-        currentNodeIdx = stack[stack_ptr];
-        node = bvh[currentNodeIdx];
+    var stack: array<i32, 32>;
+    stack[0] = 0;
+    var stack_ptr: i32 = 0;
+
+    while (stack_ptr >= 0) {
+        let currentNodeIdx = stack[stack_ptr];
         stack_ptr = stack_ptr - 1;
+        
+        let node = bvh[currentNodeIdx];
+        let box_dist = box_intersect(node.box_min, node.box_max, ro_inv_dir, inv_dir);
+        
+        if (box_dist < 0.0 || box_dist >= min_dist) {
+            continue;
+        }
 
         if (node.poly_count > 0) {
-            // ЛИСТ
-            let box_dist = box_intersect(node.box_min, node.box_max, ro, inv_dir);
-            if (box_dist >= 0. && box_dist < min_dist) {
-                let startPoly = node.sec_child_or_first_poly;
-                let endPoly = startPoly + node.poly_count;
-                for (var i: i32 = startPoly; i < endPoly; i = i + 1) {
-                    let polygon = polygons[i];
-                    if (polygon.t >= 0. || dot(rd, polygon.normal) < 0.) {
-                        let dist = poly_intersect(ro, rd, polygons[i]);
-                        if (dist > 0.0 && dist < min_dist) {
-                            min_dist = dist;
-                            hit_poly_idx = i;
-                        }
+            let startPoly = node.sec_child_or_first_poly;
+            let endPoly = startPoly + node.poly_count;
+            
+            for (var i: i32 = startPoly; i < endPoly; i = i + 1) {
+                let polygon = polygons[i];
+                
+                if (polygon.t >= 0.0 || dot(rd, polygon.normal) < 0.0) {
+                    // ПЕРЕДАЕМ min_dist для early exit в poly_intersect
+                    let dist = poly_intersect(ro, rd, polygon, min_dist);
+                    if (dist > 0.0 && dist < min_dist) {
+                        min_dist = dist;
+                        hit_poly_idx = i;
                     }
                 }
             }
         } else {
-            let box_dist = box_intersect(node.box_min, node.box_max, ro, inv_dir);
-            if (box_dist >= 0. && box_dist < min_dist) {
-                let child1_idx  = currentNodeIdx + 1;
-                let child2_idx = node.sec_child_or_first_poly;
-                let child1 = bvh[child1_idx];
-                let child2 = bvh[child2_idx];
+            let child1_idx = currentNodeIdx + 1;
+            let child2_idx = node.sec_child_or_first_poly;
+            
+            let child1 = bvh[child1_idx];
+            let child2 = bvh[child2_idx];
 
-                let ch1_dist = box_intersect(child1.box_min, child1.box_max, ro, inv_dir);
-                let ch2_dist = box_intersect(child2.box_min, child2.box_max, ro, inv_dir);
+            let ch1_dist = box_intersect(child1.box_min, child1.box_max, ro_inv_dir, inv_dir);
+            let ch2_dist = box_intersect(child2.box_min, child2.box_max, ro_inv_dir, inv_dir);
 
-                if (ch1_dist >= 0. && ch1_dist < min_dist) {
-                    if (ch2_dist >= 0 && ch2_dist < min_dist) {
-                        stack_ptr += 2;
-                        if (ch1_dist < ch2_dist) {
-                            stack[stack_ptr-1] = child2_idx;
-                            stack[stack_ptr] = child1_idx;
-                        } else {
-                            stack[stack_ptr-1] = child1_idx;
-                            stack[stack_ptr] = child2_idx;
-                        }
-                    } else {
-                        stack_ptr++;
-                        stack[stack_ptr] = child1_idx;
-                    }
-                } else if (ch2_dist >= 0 && ch2_dist < min_dist) {
-                    stack_ptr++;
+            let c1_hit = ch1_dist >= 0.0 && ch1_dist < min_dist;
+            let c2_hit = ch2_dist >= 0.0 && ch2_dist < min_dist;
+
+            if (c1_hit && c2_hit) {
+                stack_ptr = min(stack_ptr + 2, 31);
+                if (ch1_dist < ch2_dist) {
+                    stack[stack_ptr - 1] = child2_idx;
+                    stack[stack_ptr] = child1_idx;
+                } else {
+                    stack[stack_ptr - 1] = child1_idx;
                     stack[stack_ptr] = child2_idx;
                 }
+            } else if (c1_hit) {
+                stack_ptr = min(stack_ptr + 1, 31);
+                stack[stack_ptr] = child1_idx;
+            } else if (c2_hit) {
+                stack_ptr = min(stack_ptr + 1, 31);
+                stack[stack_ptr] = child2_idx;
             }
         }
-        keep_running = stack_ptr >= 0;
     }
-    // --- КОНЕЦ ОБХОДА BVH ---
 
     return RayHit(hit_poly_idx, min_dist);
 }
