@@ -3,4 +3,5 @@ pub mod compositor;
 pub mod denoise_pass1;
 pub mod denoise_pass2;
 pub mod path_splitter;
+pub mod primary_raster;
 pub mod texture_mapping;

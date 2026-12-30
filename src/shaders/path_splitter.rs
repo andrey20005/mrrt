@@ -7,9 +7,11 @@ pub mod bind_groups {
         pub uf: wgpu::BufferBinding<'a>,
         pub polygons: wgpu::BufferBinding<'a>,
         pub bvh: wgpu::BufferBinding<'a>,
-        pub compact_buffer: wgpu::BufferBinding<'a>,
+        pub dir_buffer: wgpu::BufferBinding<'a>,
         pub center_buffer: wgpu::BufferBinding<'a>,
-        pub output_texture: &'a wgpu::TextureView,
+        pub light_buffer: wgpu::BufferBinding<'a>,
+        pub gbuffer_position: &'a wgpu::TextureView,
+        pub gbuffer_poly: &'a wgpu::TextureView,
     }
     const LAYOUT_DESCRIPTOR0: wgpu::BindGroupLayoutDescriptor = wgpu::BindGroupLayoutDescriptor {
         label: Some("LayoutDescriptor0"),
@@ -65,12 +67,32 @@ pub mod bind_groups {
                 count: None,
             },
             wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
                 binding: 3,
                 visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
                     view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
                 },
                 count: None,
             },
@@ -99,15 +121,23 @@ pub mod bind_groups {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::Buffer(bindings.compact_buffer),
+                        resource: wgpu::BindingResource::Buffer(bindings.dir_buffer),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::Buffer(bindings.center_buffer),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(bindings.light_buffer),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(bindings.output_texture),
+                        resource: wgpu::BindingResource::TextureView(bindings.gbuffer_position),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(bindings.gbuffer_poly),
                     },
                 ],
                 label: Some("BindGroup0"),
@@ -180,12 +210,16 @@ pub struct CenterData {
     pub normal_and_mat: [half::f16; 4],
     pub color_and_pad: [half::f16; 4],
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct DirData {
+    pub dir_and_length: [half::f16; 4],
+}
 pub const ENTRY_MAIN_PASS1: &str = "main_pass1";
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct NeighborDataCompact {
+pub struct LightData {
     pub light_and_noisy: [half::f16; 4],
-    pub dir_and_length: [half::f16; 4],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]

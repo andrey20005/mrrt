@@ -9,31 +9,116 @@ use crate::fps_counter::FrameTimeCounter;
 use crate::polygon::{Polygon, PolygonSliceExt};
 use crate::bvh::{self, BvhNode};
 use crate::obj_parser;
-use crate::shaders::{path_splitter, compositor};
+use crate::shaders::{path_splitter, compositor, denoise_pass1, denoise_pass2, primary_raster};
 use crate::texture_mapping::{RenderTexture, TextureMapping};
+
+// G-buffer для первого попадания камерного луча, заполняется растеризацией.
+struct GBuffer {
+    // Сами текстуры не читаются в коде, но держат ресурсы живыми.
+    _position_texture: wgpu::Texture,
+    position_view: wgpu::TextureView,
+    _poly_texture: wgpu::Texture,
+    poly_view: wgpu::TextureView,
+    _depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+}
+
+impl GBuffer {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+
+        let position_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("G-Buffer Position"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // f32, чтобы точка попадания и расстояние не теряли точность:
+            // иначе вторичный луч может снова попасть в ту же поверхность.
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        let poly_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("G-Buffer Polygon"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("G-Buffer Depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+
+        let position_view = position_texture.create_view(&Default::default());
+        let poly_view = poly_texture.create_view(&Default::default());
+        let depth_view = depth_texture.create_view(&Default::default());
+
+        Self {
+            _position_texture: position_texture,
+            position_view,
+            _poly_texture: poly_texture,
+            poly_view,
+            _depth_texture: depth_texture,
+            depth_view,
+        }
+    }
+}
 
 pub struct RayApp {
     // Наши вспомогательные инструменты
     render_texture: RenderTexture,
     texture_mapping: TextureMapping,
     
-    // Два вычислительных пайплайна: трассировка путей и композитинг/денойзер
+    // Растеризация первого попадания камерного луча
+    primary_raster_pipeline: wgpu::RenderPipeline,
+    primary_vertex_buffer: wgpu::Buffer,
+    primary_vertex_count: u32,
+    gbuffer: GBuffer,
+
+    // Вычислительные пайплайны: трассировка, простой композитинг и денойзер из двух этапов
     path_splitter_pipeline: wgpu::ComputePipeline,
     compositor_pipeline: wgpu::ComputePipeline,
-    compositor_denoise_pipeline: wgpu::ComputePipeline,
+    denoise_pass1_pipeline: wgpu::ComputePipeline,
+    denoise_pass2_pipeline: wgpu::ComputePipeline,
     denoise_enabled: bool,
     
     // Бинд-группы для каждого прохода
-    bind_group_pass1: path_splitter::bind_groups::BindGroup0,
-    bind_group_pass2: compositor::bind_groups::BindGroup0,
+    bind_group_primary_raster: primary_raster::bind_groups::BindGroup0,
+    bind_group_path_splitter: path_splitter::bind_groups::BindGroup0,
+    bind_group_compositor: compositor::bind_groups::BindGroup0,
+    bind_group_denoise_pass1: denoise_pass1::bind_groups::BindGroup0,
+    bind_group_denoise_pass2: denoise_pass2::bind_groups::BindGroup0,
+
+    // Промежуточная HDR-текстура между этапами денойзера
+    denoise_pass1_texture: wgpu::Texture,
+    denoise_pass1_view: wgpu::TextureView,
     
     // Буферы с данными сцены и промежуточными результатами трассировки
     uniform_buffer:   wgpu::Buffer,
     polygons_buffer:  wgpu::Buffer,
     bvh_buffer:       wgpu::Buffer,
-    // Компактные полутоновые данные для денойзера (16 байт на пиксель)
-    compact_buffer:   wgpu::Buffer,
+    // Раздельные полутоновые буферы для денойзера:
+    // направление и длина пути (8 байт), цвет/нормаль (16 байт), свет (8 байт) на пиксель.
+    dir_buffer:       wgpu::Buffer,
     center_buffer:    wgpu::Buffer,
+    light_buffer:     wgpu::Buffer,
     
     camera: Camera,
     
@@ -106,6 +191,17 @@ impl AppLogic for RayApp {
         println!("Полигонов в одном листе:    Мин: {}, Макс: {}, Среднее: {:.2}", bvh_stats.min_poly_in_leaf, bvh_stats.max_poly_in_leaf, bvh_stats.avg_poly_in_leaf);
         println!("==================================================");
 
+        // Вершины для растеризации первого попадания: по три вершины на полигон.
+        let primary_vertices: Vec<[f32; 3]> = scene_polygons.iter().flat_map(|p| {
+            [p.v1.to_array(), p.v2.to_array(), p.v3.to_array()]
+        }).collect();
+        let primary_vertex_count = primary_vertices.len() as u32;
+        let primary_vertex_buffer = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Primary Vertex Buffer"),
+            contents: bytemuck::cast_slice(&primary_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
         // Конвертируем CPU-полигоны в GPU-структуры шейдера path_splitter
         let gpu_polygons: Vec<path_splitter::Polygon> = scene_polygons.iter().map(|p| {
             let src = p.to_gpu();
@@ -159,14 +255,15 @@ impl AppLogic for RayApp {
         let (v_width, v_height) = render_texture.virtual_size();
         let pixel_count = (v_width * v_height) as u64;
         
-        // По одному элементу (16 байт) на пиксель для каждого из двух буферов.
-        let compact_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Compact Buffer"),
-            size: pixel_count * 16,
+        // Направление + длина пути: 8 байт на пиксель.
+        let dir_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Dir Buffer"),
+            size: pixel_count * 8,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
+        // Нормаль, материал и цвет точки: 16 байт на пиксель.
         let center_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Center Buffer"),
             size: pixel_count * 16,
@@ -174,10 +271,88 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
+        // Отражённый свет и флаг шума: 8 байт на пиксель.
+        let light_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Light Buffer"),
+            size: pixel_count * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        // Промежуточная rgba16float-текстура для передачи освещённости из первого
+        // прохода денойзера во второй.
+        let denoise_pass1_texture = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Denoise Pass 1 Output"),
+            size: wgpu::Extent3d {
+                width: v_width,
+                height: v_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let denoise_pass1_view = denoise_pass1_texture.create_view(&Default::default());
+
+        let gbuffer = GBuffer::new(&state.device, v_width, v_height);
 
         // --- СБОРКА ПАЙПЛАЙНОВ ---
         let texture_mapping = TextureMapping::new(state);
-        
+
+        let primary_raster_module = primary_raster::create_shader_module(&state.device);
+        let primary_raster_pipeline = state.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Primary Raster Pipeline"),
+            layout: Some(&primary_raster::create_pipeline_layout(&state.device)),
+            vertex: wgpu::VertexState {
+                module: &primary_raster_module,
+                entry_point: Some(primary_raster::ENTRY_VERTEX_MAIN),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &primary_raster_module,
+                entry_point: Some(primary_raster::ENTRY_FRAGMENT_MAIN),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let path_splitter_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Path Splitter Pipeline"),
             layout: Some(&path_splitter::create_pipeline_layout(&state.device)),
@@ -198,32 +373,63 @@ impl AppLogic for RayApp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let compositor_denoise_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Compositor Denoise Pipeline"),
-            layout: Some(&compositor_layout),
-            module: &compositor_module,
-            // main_denoise — сборка кадра с денойзером
-            entry_point: Some(compositor::ENTRY_MAIN_DENOISE),
+        let denoise_pass1_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Denoise Pass 1 Pipeline"),
+            layout: Some(&denoise_pass1::create_pipeline_layout(&state.device)),
+            module: &denoise_pass1::create_shader_module(&state.device),
+            entry_point: Some(denoise_pass1::ENTRY_MAIN_DENOISE_PASS1),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let denoise_pass2_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Denoise Pass 2 Pipeline"),
+            layout: Some(&denoise_pass2::create_pipeline_layout(&state.device)),
+            module: &denoise_pass2::create_shader_module(&state.device),
+            entry_point: Some(denoise_pass2::ENTRY_MAIN_DENOISE_PASS2),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let bindings_raster = primary_raster::bind_groups::BindGroupLayout0 {
+            uf: uniform_buffer.as_entire_buffer_binding(),
+            polygons: polygons_buffer.as_entire_buffer_binding(),
+        };
+        let bind_group_primary_raster = primary_raster::bind_groups::BindGroup0::from_bindings(&state.device, bindings_raster);
 
         let bindings1 = path_splitter::bind_groups::BindGroupLayout0 {
             uf: uniform_buffer.as_entire_buffer_binding(),
             polygons: polygons_buffer.as_entire_buffer_binding(),
             bvh: bvh_buffer.as_entire_buffer_binding(),
-            output_texture: render_texture.texture_view(),
-            compact_buffer: compact_buffer.as_entire_buffer_binding(),
+            dir_buffer: dir_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
+            light_buffer: light_buffer.as_entire_buffer_binding(),
+            gbuffer_position: &gbuffer.position_view,
+            gbuffer_poly: &gbuffer.poly_view,
         };
-        let bind_group_pass1 = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
+        let bind_group_path_splitter = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
 
         let bindings2 = compositor::bind_groups::BindGroupLayout0 {
-            compact_buffer: compact_buffer.as_entire_buffer_binding(),
+            light_buffer: light_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
             output_texture: render_texture.texture_view(),
         };
-        let bind_group_pass2 = compositor::bind_groups::BindGroup0::from_bindings(&state.device, bindings2);
+        let bind_group_compositor = compositor::bind_groups::BindGroup0::from_bindings(&state.device, bindings2);
+
+        let bindings_denoise_pass1 = denoise_pass1::bind_groups::BindGroupLayout0 {
+            dir_buffer: dir_buffer.as_entire_buffer_binding(),
+            center_buffer: center_buffer.as_entire_buffer_binding(),
+            light_buffer: light_buffer.as_entire_buffer_binding(),
+            pass1_output: &denoise_pass1_view,
+        };
+        let bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
+
+        let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
+            dir_buffer: dir_buffer.as_entire_buffer_binding(),
+            center_buffer: center_buffer.as_entire_buffer_binding(),
+            pass1_input: &denoise_pass1_view,
+            output_texture: render_texture.texture_view(),
+        };
+        let bind_group_denoise_pass2 = denoise_pass2::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass2);
 
         let w = state.size.width as f32;
         let h = state.size.height as f32;
@@ -234,17 +440,28 @@ impl AppLogic for RayApp {
         Self {
             render_texture,
             texture_mapping,
+            primary_raster_pipeline,
+            primary_vertex_buffer,
+            primary_vertex_count,
+            gbuffer,
             path_splitter_pipeline,
             compositor_pipeline,
-            compositor_denoise_pipeline,
+            denoise_pass1_pipeline,
+            denoise_pass2_pipeline,
             denoise_enabled: true,
-            bind_group_pass1,
-            bind_group_pass2,
+            bind_group_primary_raster,
+            bind_group_path_splitter,
+            bind_group_compositor,
+            bind_group_denoise_pass1,
+            bind_group_denoise_pass2,
+            denoise_pass1_texture,
+            denoise_pass1_view,
             uniform_buffer,
             polygons_buffer,
             bvh_buffer,
+            dir_buffer,
             center_buffer,
-            compact_buffer,
+            light_buffer,
             camera,
             start_time: std::time::Instant::now(),
             aspect,
@@ -266,9 +483,9 @@ impl AppLogic for RayApp {
         let pixel_count = (v_width * v_height) as u64;
 
         // Пересоздаем промежуточные буферы под новый виртуальный размер текстуры.
-        self.compact_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Compact Buffer"),
-            size: pixel_count * 16,
+        self.dir_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Dir Buffer"),
+            size: pixel_count * 8,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -280,22 +497,65 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
+        self.light_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Light Buffer"),
+            size: pixel_count * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        // Пересоздаём промежуточную текстуру денойзера под новый размер
+        self.denoise_pass1_texture = state.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Denoise Pass 1 Output"),
+            size: wgpu::Extent3d {
+                width: v_width,
+                height: v_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        self.denoise_pass1_view = self.denoise_pass1_texture.create_view(&Default::default());
+        self.gbuffer = GBuffer::new(&state.device, v_width, v_height);
+
         let bindings1 = path_splitter::bind_groups::BindGroupLayout0 {
             uf: self.uniform_buffer.as_entire_buffer_binding(),
             polygons: self.polygons_buffer.as_entire_buffer_binding(),
             bvh: self.bvh_buffer.as_entire_buffer_binding(),
-            output_texture: self.render_texture.texture_view(),
-            compact_buffer: self.compact_buffer.as_entire_buffer_binding(),
+            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
+            light_buffer: self.light_buffer.as_entire_buffer_binding(),
+            gbuffer_position: &self.gbuffer.position_view,
+            gbuffer_poly: &self.gbuffer.poly_view,
         };
-        self.bind_group_pass1 = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
+        self.bind_group_path_splitter = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
 
         let bindings2 = compositor::bind_groups::BindGroupLayout0 {
-            compact_buffer: self.compact_buffer.as_entire_buffer_binding(),
+            light_buffer: self.light_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
             output_texture: self.render_texture.texture_view(),
         };
-        self.bind_group_pass2 = compositor::bind_groups::BindGroup0::from_bindings(&state.device, bindings2);
+        self.bind_group_compositor = compositor::bind_groups::BindGroup0::from_bindings(&state.device, bindings2);
+
+        let bindings_denoise_pass1 = denoise_pass1::bind_groups::BindGroupLayout0 {
+            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
+            center_buffer: self.center_buffer.as_entire_buffer_binding(),
+            light_buffer: self.light_buffer.as_entire_buffer_binding(),
+            pass1_output: &self.denoise_pass1_view,
+        };
+        self.bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
+
+        let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
+            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
+            center_buffer: self.center_buffer.as_entire_buffer_binding(),
+            pass1_input: &self.denoise_pass1_view,
+            output_texture: self.render_texture.texture_view(),
+        };
+        self.bind_group_denoise_pass2 = denoise_pass2::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass2);
     }
 
     fn handle_input(&mut self, state: &AppState, event: &WindowEvent) -> bool {
@@ -393,9 +653,50 @@ impl AppLogic for RayApp {
         let workgroup_y = (v_height + 15) / 16;
 
         // ==========================================
+        // ШАГ 0: РАСТЕРИЗАЦИЯ — первое попадание камерного луча в G-buffer.
+        // ==========================================
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Pass 0: Primary Raster"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.gbuffer.position_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.gbuffer.poly_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.gbuffer.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            rpass.set_pipeline(&self.primary_raster_pipeline);
+            primary_raster::set_bind_groups(&mut rpass, &self.bind_group_primary_raster);
+            rpass.set_vertex_buffer(0, self.primary_vertex_buffer.slice(..));
+            rpass.draw(0..self.primary_vertex_count, 0..1);
+        }
+
+        // ==========================================
         // ШАГ 1: PATH SPLITTER — трассировка одного луча на пиксель.
-        // Здесь ищем первую «шумную» поверхность, сохраняем направление,
-        // нормаль, длину пути и цвет в промежуточные буферы.
+        // Первое попадание берётся из G-buffer, остальные отскоки идут через BVH.
         // ==========================================
         {
             let mut cpass1 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -403,27 +704,44 @@ impl AppLogic for RayApp {
                 timestamp_writes: None,
             });
             cpass1.set_pipeline(&self.path_splitter_pipeline);
-            path_splitter::set_bind_groups(&mut cpass1, &self.bind_group_pass1);
+            path_splitter::set_bind_groups(&mut cpass1, &self.bind_group_path_splitter);
             cpass1.dispatch_workgroups(workgroup_x, workgroup_y, 1);
         } // Завершение compute-пасса создает барьер: данные готовы ко второму проходу.
 
         // ==========================================
-        // ШАГ 2: COMPOSITOR — сборка финального цвета из буферов
-        // (фильтрация соседей и tonemapping).
+        // ШАГ 2: ДЕНОЙЗЕР ИЗ ДВУХ ЭТАПОВ (или простой композитинг, если выключен)
         // ==========================================
-        {
-            let mut cpass2 = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        if self.denoise_enabled {
+            // Этап 1: направленный пространственный денойзер в текстуру освещённости
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Pass 2: Denoise Pass 1"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.denoise_pass1_pipeline);
+                denoise_pass1::set_bind_groups(&mut cpass, &self.bind_group_denoise_pass1);
+                cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
+            }
+
+            // Этап 2: разреженный денойзер и финальный композитинг
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Pass 3: Denoise Pass 2"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.denoise_pass2_pipeline);
+                denoise_pass2::set_bind_groups(&mut cpass, &self.bind_group_denoise_pass2);
+                cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
+            }
+        } else {
+            // Простой композитинг без денойзера
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Pass 2: Compositor"),
                 timestamp_writes: None,
             });
-            let pipeline = if self.denoise_enabled {
-                &self.compositor_denoise_pipeline
-            } else {
-                &self.compositor_pipeline
-            };
-            cpass2.set_pipeline(pipeline);
-            compositor::set_bind_groups(&mut cpass2, &self.bind_group_pass2);
-            cpass2.dispatch_workgroups(workgroup_x, workgroup_y, 1);
+            cpass.set_pipeline(&self.compositor_pipeline);
+            compositor::set_bind_groups(&mut cpass, &self.bind_group_compositor);
+            cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
         }
 
         // --- ВЫВОД РЕЗУЛЬТАТА НА ЭКРАН (RENDER PASS) ---

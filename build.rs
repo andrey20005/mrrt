@@ -53,13 +53,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // поэтому убираем этот derive из сгенерированного кода (они используются
             // только как layout-описание storage-буфера, без encase-сериализации).
             let mut content = fs::read_to_string(&out_path)?;
-            for struct_name in ["NeighborDataCompact", "CenterData"] {
+            for struct_name in ["LightData", "DirData", "CenterData"] {
                 content = content.replace(
                     &format!(
                         "#[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]\npub struct {struct_name}"
                     ),
                     &format!("#[derive(Debug, Copy, Clone, PartialEq)]\npub struct {struct_name}"),
                 );
+            }
+            // G-buffer позиции хранится в Rgba32Float — это нефильтруемая текстура,
+            // а wgsl_to_wgpu по типу texture_2d<f32> генерирует filterable: true.
+            if file_name == "path_splitter" {
+                if let Some(binding_pos) = content.find("binding: 3,") {
+                    let tail = &content[binding_pos..];
+                    if let Some(filter_pos) = tail.find("filterable: true") {
+                        let abs = binding_pos + filter_pos;
+                        content.replace_range(
+                            abs..abs + "filterable: true".len(),
+                            "filterable: false",
+                        );
+                    }
+                }
             }
             fs::write(&out_path, content)?;
         }

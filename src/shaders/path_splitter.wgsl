@@ -52,12 +52,12 @@ struct BvhNode {
 }
 @binding(2) @group(0) var<storage, read> bvh: array<BvhNode>;
 
-// Компактные данные пути для денойзера (ровно 16 байт на пиксель).
-struct NeighborDataCompact {
-    light_and_noisy: vec4<f16>, // xyz: reflected_light, w: has_noisy (1 — шумный путь, -1 — чистый)
-    dir_and_length: vec4<f16>,  // xyz: hit_dir, w: path_length
+// 8 байт на пиксель: направление луча и длина пути.
+// Знак длины пути кодирует шумность: положительная — шумный путь, отрицательная — чистый.
+struct DirData {
+    dir_and_length: vec4<f16>,  // xyz: hit_dir, w: signed path_length
 }
-@binding(4) @group(0) var<storage, read_write> compact_buffer: array<NeighborDataCompact>;
+@binding(4) @group(0) var<storage, read_write> dir_buffer: array<DirData>;
 
 // Данные об освещаемой точке (нормаль, материал, поглощающий цвет).
 struct CenterData {
@@ -66,8 +66,17 @@ struct CenterData {
 }
 @binding(5) @group(0) var<storage, read_write> center_buffer: array<CenterData>;
 
-// Выходная текстура первому проходу не нужна, кроме как источник dimensions.
-@binding(3) @group(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
+// 8 байт на пиксель: отражённый свет и флаг шума.
+struct LightData {
+    light_and_noisy: vec4<f16>, // xyz: reflected_light, w: has_noisy (1 — шумный путь, -1 — чистый)
+}
+@binding(6) @group(0) var<storage, read_write> light_buffer: array<LightData>;
+
+// G-buffer, заполненный растеризацией первого попадания камерного луча.
+// xyz — точка попадания в мире, w — расстояние от камеры.
+@binding(3) @group(0) var gbuffer_position: texture_2d<f32>;
+// Номер попавшего полигона + 1 (0 — промах/фон).
+@binding(7) @group(0) var gbuffer_poly: texture_2d<u32>;
 
 // --- ГЕНЕРАТОР СЛУЧАЙНЫХ ЧИСЕЛ (PCG-подобный хэш) ---
 var<private> rng_state: u32;
@@ -322,8 +331,9 @@ struct TraceData {
     path_length: f32,
 }
 
-// Трассировка с разделением пути
-fn trace_ray_split(ro_in: vec3f, rd_in: vec3f) -> TraceData {
+// Трассировка с разделением пути.
+// Первое попадание уже известно из G-buffer, остальные отскоки ищутся через BVH.
+fn trace_ray_split(ro_in: vec3f, rd_in: vec3f, first_hit: RayHit) -> TraceData {
     var data: TraceData;
     data.color = vec3f(0.0);
     data.reflected_light = vec3f(1.0);
@@ -340,7 +350,10 @@ fn trace_ray_split(ro_in: vec3f, rd_in: vec3f) -> TraceData {
     var remaining_throughput = vec3f(1.0);
 
     for (var i = uf.bounces; i > 0; i--) {
-        let hit = cast_ray(ro, rd);
+        var hit = first_hit;
+        if (i != uf.bounces) {
+            hit = cast_ray(ro, rd);
+        }
 
         if (!found_noisy) {
             // let refl = reflect_ray(ro, rd, hit);
@@ -415,25 +428,40 @@ fn trace_ray_split(ro_in: vec3f, rd_in: vec3f) -> TraceData {
 // Запускается по одному разу на пиксель виртуальной текстуры.
 @compute @workgroup_size(16, 16)
 fn main_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let dimensions = textureDimensions(output_texture);
+    let dimensions = textureDimensions(gbuffer_position);
     if (global_id.x >= dimensions.x || global_id.y >= dimensions.y) { return; }
     
-    let uv = (vec2<f32>(global_id.xy) / vec2<f32>(dimensions) - 0.5) * uf.aspect;
     rng_state = new_seed(vec4u(bitcast<u32>(uf.time), global_id.x, global_id.y, 0));
 
-    let ro = uf.camera_pos;
-    let rd = normalize(uf.camera_mat * vec3f(uv + uf.pixel_size * vec2f(random_f32(), random_f32()), uf.camera_zoom));
+    let pixel = vec2<i32>(global_id.xy);
+    let hit_data = textureLoad(gbuffer_position, pixel, 0);
+    let poly_id = textureLoad(gbuffer_poly, pixel, 0).r;
 
-    let data = trace_ray_split(ro, rd);
+    let ro = uf.camera_pos;
+    var first_hit = RayHit(-1, 1000000.0);
+    var rd = vec3f(0.0, 0.0, 1.0);
+    if (poly_id > 0u) {
+        let hit_pos = hit_data.xyz;
+        first_hit = RayHit(i32(poly_id) - 1, hit_data.w);
+        rd = normalize(hit_pos - ro);
+    }
+
+    let data = trace_ray_split(ro, rd, first_hit);
     let idx = global_id.y * dimensions.x + global_id.x;
     
-    compact_buffer[idx] = NeighborDataCompact(
-        vec4<f16>(f16(data.reflected_light.r), f16(data.reflected_light.g), f16(data.reflected_light.b), f16(data.has_noisy)),
-        vec4<f16>(f16(data.hit_dir.x), f16(data.hit_dir.y), f16(data.hit_dir.z), f16(data.path_length))
+    // Знак длины пути: положительный для шумного пути, отрицательный для чистого.
+    let encoded_length = data.has_noisy * max(f32(data.path_length), 0.0001);
+
+    dir_buffer[idx] = DirData(
+        vec4<f16>(f16(data.hit_dir.x), f16(data.hit_dir.y), f16(data.hit_dir.z), f16(encoded_length))
     );
 
     center_buffer[idx] = CenterData(
         vec4<f16>(f16(data.hit_normal.x), f16(data.hit_normal.y), f16(data.hit_normal.z), f16(data.hit_mat_type)),
         vec4<f16>(f16(data.color.r), f16(data.color.g), f16(data.color.b), f16(0.0))
+    );
+
+    light_buffer[idx] = LightData(
+        vec4<f16>(f16(data.reflected_light.r), f16(data.reflected_light.g), f16(data.reflected_light.b), f16(data.has_noisy))
     );
 }

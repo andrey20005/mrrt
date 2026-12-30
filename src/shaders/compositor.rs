@@ -4,7 +4,7 @@ pub mod bind_groups {
     pub struct BindGroup0(wgpu::BindGroup);
     #[derive(Debug)]
     pub struct BindGroupLayout0<'a> {
-        pub compact_buffer: wgpu::BufferBinding<'a>,
+        pub light_buffer: wgpu::BufferBinding<'a>,
         pub center_buffer: wgpu::BufferBinding<'a>,
         pub output_texture: &'a wgpu::TextureView,
     }
@@ -12,7 +12,7 @@ pub mod bind_groups {
         label: Some("LayoutDescriptor0"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
-                binding: 4,
+                binding: 6,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -53,8 +53,8 @@ pub mod bind_groups {
                 layout: &bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Buffer(bindings.compact_buffer),
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(bindings.light_buffer),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
@@ -103,19 +103,6 @@ pub mod compute {
             cache: Default::default(),
         })
     }
-    pub const MAIN_DENOISE_WORKGROUP_SIZE: [u32; 3] = [16, 16, 1];
-    pub fn create_main_denoise_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
-        let module = super::create_shader_module(device);
-        let layout = super::create_pipeline_layout(device);
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Compute Pipeline main_denoise"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("main_denoise"),
-            compilation_options: Default::default(),
-            cache: Default::default(),
-        })
-    }
 }
 pub const SOURCE: &str = include_str!("compositor.wgsl");
 pub fn create_shader_module(device: &wgpu::Device) -> wgpu::ShaderModule {
@@ -140,13 +127,11 @@ pub struct CenterData {
     pub normal_and_mat: [half::f16; 4],
     pub color_and_pad: [half::f16; 4],
 }
-pub const ENTRY_MAIN_DENOISE: &str = "main_denoise";
 pub const ENTRY_MAIN_PASS2: &str = "main_pass2";
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub struct NeighborDataCompact {
+pub struct LightData {
     pub light_and_noisy: [half::f16; 4],
-    pub dir_and_length: [half::f16; 4],
 }
 pub trait SetBindGroup {
     fn set_bind_group(
