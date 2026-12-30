@@ -21,6 +21,12 @@ struct LightData {
 }
 @binding(6) @group(0) var<storage, read> light_buffer: array<LightData>;
 
+// Направление зеркального отражения центрального пикселя (читается один раз на пиксель).
+struct SpecData {
+    spec_dir: vec4<f16>, // xyz: mirror reflection dir, w: 0.0
+}
+@binding(7) @group(0) var<storage, read> spec_buffer: array<SpecData>;
+
 // Промежуточная текстура для передачи освещённости во второй проход
 @binding(3) @group(0) var pass1_output: texture_storage_2d<rgba16float, write>;
 
@@ -28,6 +34,11 @@ struct LightData {
 // квадрат 7x7 со срезанными углами. Точность формы некритична, зато проще и быстрее.
 // Массив смещений не нужен — координаты считаются прямо в цикле.
 const RADIUS: i32 = 3;
+
+// Ближайшие 8 соседей (dx^2 + dy^2 <= 2) на плоской поверхности
+// (почти одинаковая длина пути) получают коэффициент 1.0, как центральный пиксель.
+const NEAR_D2: i32 = 2;
+const NEAR_DEPTH: f32 = 0.9;
 
 // Пространственный вес Гаусса exp(-d2 / 12) по квадрату расстояния d2.
 fn gauss_weight(d2: i32) -> f32 {
@@ -114,11 +125,44 @@ fn main_denoise_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         f32(center_data.normal_and_mat.z)
     ));
     let center_path_length = max(abs(f32(dir_buffer[idx].dir_and_length.w)), 0.0001);
+    // Тип материала: 0 — зеркало, 1 — матовый, между 0 и 1 — полуматовый.
+    // У односторонних поверхностей знак отрицательный, поэтому берём модуль.
+    let mat_t = clamp(abs(f32(center_data.normal_and_mat.w)), 0.0, 1.0);
 
     // Локальный базис вокруг нормали
     let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(center_normal.x) > 0.9);
     let tangent = normalize(cross(up, center_normal));
     let bitangent = cross(center_normal, tangent);
+
+    // Направление зеркального отражения для сужения корзин полуматовых поверхностей.
+    let spec_data = spec_buffer[idx].spec_dir;
+    let spec_raw = vec3f(f32(spec_data.x), f32(spec_data.y), f32(spec_data.z));
+    let spec_len = length(spec_raw);
+    let spec_dir = select(center_normal, spec_raw / max(spec_len, 0.0001), spec_len > 0.0001);
+
+    // Базовые направления 9 корзин (для матовой поверхности, t = 1).
+    // Для полуматовых смешиваем их с зеркальным направлением: при t -> 0
+    // все корзины стягиваются к блику, при t = 1 остаются диффузными.
+    let base0 = center_normal;
+    let base1 = normalize(center_normal + K_INNER * tangent);
+    let base2 = normalize(center_normal - K_INNER * tangent);
+    let base3 = normalize(center_normal + K_INNER * bitangent);
+    let base4 = normalize(center_normal - K_INNER * bitangent);
+    let base5 = normalize(center_normal + K_OUTER * (tangent + bitangent));
+    let base6 = normalize(center_normal + K_OUTER * (tangent - bitangent));
+    let base7 = normalize(center_normal - K_OUTER * (tangent - bitangent));
+    let base8 = normalize(center_normal - K_OUTER * (tangent + bitangent));
+
+    let bin_dir0 = normalize(mix(spec_dir, base0, mat_t));
+    let bin_dir1 = normalize(mix(spec_dir, base1, mat_t));
+    let bin_dir2 = normalize(mix(spec_dir, base2, mat_t));
+    let bin_dir3 = normalize(mix(spec_dir, base3, mat_t));
+    let bin_dir4 = normalize(mix(spec_dir, base4, mat_t));
+    let bin_dir5 = normalize(mix(spec_dir, base5, mat_t));
+    let bin_dir6 = normalize(mix(spec_dir, base6, mat_t));
+    let bin_dir7 = normalize(mix(spec_dir, base7, mat_t));
+    let bin_dir8 = normalize(mix(spec_dir, base8, mat_t));
+    let is_matte = mat_t >= 0.999;
 
     // 9 отдельных аккумуляторов вместо массива: x,y,z — свет * вес, w — сумма весов.
     var bin0 = vec4f(0.0);
@@ -165,11 +209,37 @@ fn main_denoise_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let u = dot(neighbor_dir, tangent);
             let v = dot(neighbor_dir, bitangent);
             let w = dot(neighbor_dir, center_normal);
-            let bin_idx = select_bin(u, v, w);
+            var bin_idx: i32 = -1;
+            if (is_matte) {
+                bin_idx = select_bin(u, v, w);
+            } else if (w >= 0.0) {
+                // Для полуматовых корзины уже повёрнуты к блику, симметрия
+                // относительно базиса нарушена — ищем максимум по 9 dot.
+                var best = dot(neighbor_dir, bin_dir0);
+                bin_idx = 0;
+                let s1 = dot(neighbor_dir, bin_dir1);
+                if (s1 > best) { best = s1; bin_idx = 1; }
+                let s2 = dot(neighbor_dir, bin_dir2);
+                if (s2 > best) { best = s2; bin_idx = 2; }
+                let s3 = dot(neighbor_dir, bin_dir3);
+                if (s3 > best) { best = s3; bin_idx = 3; }
+                let s4 = dot(neighbor_dir, bin_dir4);
+                if (s4 > best) { best = s4; bin_idx = 4; }
+                let s5 = dot(neighbor_dir, bin_dir5);
+                if (s5 > best) { best = s5; bin_idx = 5; }
+                let s6 = dot(neighbor_dir, bin_dir6);
+                if (s6 > best) { best = s6; bin_idx = 6; }
+                let s7 = dot(neighbor_dir, bin_dir7);
+                if (s7 > best) { best = s7; bin_idx = 7; }
+                let s8 = dot(neighbor_dir, bin_dir8);
+                if (s8 > best) { best = s8; bin_idx = 8; }
+            }
             if (bin_idx < 0) { continue; }
 
             let diff = neighbor_path_length / center_path_length - 1.0;
-            let w_spatial = gauss_weight(d2) * max(0.0, 1.0 - diff * diff * 100.0);
+            let w_depth = max(0.0, 1.0 - diff * diff * 100.0);
+            let is_near = d2 <= NEAR_D2 && w_depth >= NEAR_DEPTH;
+            let w_spatial = select(gauss_weight(d2) * w_depth, 1.0, is_near);
 
             let contribution = vec4f(neighbor_reflected, 1.0) * w_spatial;
             switch (bin_idx) {

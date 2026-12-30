@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // поэтому убираем этот derive из сгенерированного кода (они используются
             // только как layout-описание storage-буфера, без encase-сериализации).
             let mut content = fs::read_to_string(&out_path)?;
-            for struct_name in ["LightData", "DirData", "CenterData"] {
+            for struct_name in ["LightData", "DirData", "CenterData", "SpecData"] {
                 content = content.replace(
                     &format!(
                         "#[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]\npub struct {struct_name}"

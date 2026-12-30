@@ -10,6 +10,7 @@ pub mod bind_groups {
         pub dir_buffer: wgpu::BufferBinding<'a>,
         pub center_buffer: wgpu::BufferBinding<'a>,
         pub light_buffer: wgpu::BufferBinding<'a>,
+        pub spec_buffer: wgpu::BufferBinding<'a>,
         pub gbuffer_position: &'a wgpu::TextureView,
         pub gbuffer_poly: &'a wgpu::TextureView,
     }
@@ -77,6 +78,16 @@ pub mod bind_groups {
                 count: None,
             },
             wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
                 binding: 3,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Texture {
@@ -130,6 +141,10 @@ pub mod bind_groups {
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::Buffer(bindings.light_buffer),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Buffer(bindings.spec_buffer),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -229,6 +244,11 @@ pub struct Polygon {
     pub origin: glam::Vec3,
     pub color: glam::Vec3,
     pub t: f32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct SpecData {
+    pub spec_dir: [half::f16; 4],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]

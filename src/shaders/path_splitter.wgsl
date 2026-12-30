@@ -72,6 +72,13 @@ struct LightData {
 }
 @binding(6) @group(0) var<storage, read_write> light_buffer: array<LightData>;
 
+// 8 байт на пиксель: направление зеркального отражения на первой шумной поверхности.
+// Нужно денойзеру, чтобы для полуматовых материалов сужать корзины вокруг блика.
+struct SpecData {
+    spec_dir: vec4<f16>, // xyz: mirror reflection dir, w: 0.0
+}
+@binding(8) @group(0) var<storage, read_write> spec_buffer: array<SpecData>;
+
 // G-buffer, заполненный растеризацией первого попадания камерного луча.
 // xyz — точка попадания в мире, w — расстояние от камеры.
 @binding(3) @group(0) var gbuffer_position: texture_2d<f32>;
@@ -328,6 +335,7 @@ struct TraceData {
     hit_mat_type: f32,
     hit_normal: vec3f,
     hit_dir: vec3f,
+    hit_spec_dir: vec3f,
     path_length: f32,
 }
 
@@ -341,6 +349,7 @@ fn trace_ray_split(ro_in: vec3f, rd_in: vec3f, first_hit: RayHit) -> TraceData {
     data.hit_mat_type = 0.0;
     data.hit_normal = vec3f(0.0);
     data.hit_dir = vec3f(0.0);
+    data.hit_spec_dir = vec3f(0.0);
     data.path_length = 0.0;
 
     var throughput = vec3f(1.0);
@@ -382,6 +391,7 @@ fn trace_ray_split(ro_in: vec3f, rd_in: vec3f, first_hit: RayHit) -> TraceData {
                 data.hit_normal = poly.normal;
                 if (dot(rd, poly.normal) > 0.0) { data.hit_normal = -poly.normal; }
                 data.hit_dir = refl.newRd;
+                data.hit_spec_dir = reflect(rd, data.hit_normal);
                 data.hit_mat_type = poly.t;
 
                 remaining_throughput = vec3f(1.0);
@@ -463,5 +473,9 @@ fn main_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     light_buffer[idx] = LightData(
         vec4<f16>(f16(data.reflected_light.r), f16(data.reflected_light.g), f16(data.reflected_light.b), f16(data.has_noisy))
+    );
+
+    spec_buffer[idx] = SpecData(
+        vec4<f16>(f16(data.hit_spec_dir.x), f16(data.hit_spec_dir.y), f16(data.hit_spec_dir.z), f16(0.0))
     );
 }

@@ -119,6 +119,7 @@ pub struct RayApp {
     dir_buffer:       wgpu::Buffer,
     center_buffer:    wgpu::Buffer,
     light_buffer:     wgpu::Buffer,
+    spec_buffer:      wgpu::Buffer,
     
     camera: Camera,
     
@@ -146,7 +147,7 @@ impl AppLogic for RayApp {
             ("cornell_box_blue_wall.obj",        Vec3::new(0.05, 0.05, 0.99),   -1.0, Vec3::ZERO, Mat3::IDENTITY),
             ("cornell_box_lamp.obj",             Vec3::new(1.0, 1.0, 1.0) * 5., -2.0, Vec3::ZERO, Mat3::from_diagonal(Vec3::new(2., 1., 2.))),
             ("suzanne.obj", Vec3::new(0.9, 0.9, 0.9), 1.0, Vec3::new(0.35, 0.001, 0.51), Mat3::IDENTITY),
-            ("dragon.obj",  Vec3::new(0.95, 0.85, 0.2), 0.5, Vec3::new(-0.11, 0.001, -0.42), Mat3::from_rotation_y(-40.0_f32.to_radians())),
+            ("dragon.obj",  Vec3::new(0.95, 0.85, 0.2), 0.4, Vec3::new(-0.11, 0.001, -0.42), Mat3::from_rotation_y(-40.0_f32.to_radians())),
             ("sphere.obj", Vec3::new(0.9, 0.7, 0.8), 0.0, Vec3::new(-0.43, 0.001, -0.04), Mat3::IDENTITY),
         ];
         
@@ -279,6 +280,14 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
+        // Направление зеркального отражения: 8 байт на пиксель.
+        let spec_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Spec Buffer"),
+            size: pixel_count * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
         // Промежуточная rgba16float-текстура для передачи освещённости из первого
         // прохода денойзера во второй.
         let denoise_pass1_texture = state.device.create_texture(&wgpu::TextureDescriptor {
@@ -403,6 +412,7 @@ impl AppLogic for RayApp {
             dir_buffer: dir_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
             light_buffer: light_buffer.as_entire_buffer_binding(),
+            spec_buffer: spec_buffer.as_entire_buffer_binding(),
             gbuffer_position: &gbuffer.position_view,
             gbuffer_poly: &gbuffer.poly_view,
         };
@@ -419,6 +429,7 @@ impl AppLogic for RayApp {
             dir_buffer: dir_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
             light_buffer: light_buffer.as_entire_buffer_binding(),
+            spec_buffer: spec_buffer.as_entire_buffer_binding(),
             pass1_output: &denoise_pass1_view,
         };
         let bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
@@ -426,6 +437,7 @@ impl AppLogic for RayApp {
         let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
             dir_buffer: dir_buffer.as_entire_buffer_binding(),
             center_buffer: center_buffer.as_entire_buffer_binding(),
+            spec_buffer: spec_buffer.as_entire_buffer_binding(),
             pass1_input: &denoise_pass1_view,
             output_texture: render_texture.texture_view(),
         };
@@ -462,6 +474,7 @@ impl AppLogic for RayApp {
             dir_buffer,
             center_buffer,
             light_buffer,
+            spec_buffer,
             camera,
             start_time: std::time::Instant::now(),
             aspect,
@@ -504,6 +517,13 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
+        self.spec_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Spec Buffer"),
+            size: pixel_count * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
         // Пересоздаём промежуточную текстуру денойзера под новый размер
         self.denoise_pass1_texture = state.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Denoise Pass 1 Output"),
@@ -529,6 +549,7 @@ impl AppLogic for RayApp {
             dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
             light_buffer: self.light_buffer.as_entire_buffer_binding(),
+            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
             gbuffer_position: &self.gbuffer.position_view,
             gbuffer_poly: &self.gbuffer.poly_view,
         };
@@ -545,6 +566,7 @@ impl AppLogic for RayApp {
             dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
             light_buffer: self.light_buffer.as_entire_buffer_binding(),
+            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
             pass1_output: &self.denoise_pass1_view,
         };
         self.bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
@@ -552,6 +574,7 @@ impl AppLogic for RayApp {
         let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
             dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
+            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
             pass1_input: &self.denoise_pass1_view,
             output_texture: self.render_texture.texture_view(),
         };
