@@ -4,34 +4,13 @@ pub mod bind_groups {
     pub struct BindGroup0(wgpu::BindGroup);
     #[derive(Debug)]
     pub struct BindGroupLayout0<'a> {
-        pub dir_buffer: wgpu::BufferBinding<'a>,
-        pub center_buffer: wgpu::BufferBinding<'a>,
         pub pass1_input: &'a wgpu::TextureView,
         pub pass2_output: &'a wgpu::TextureView,
+        pub low_buffer: wgpu::BufferBinding<'a>,
     }
     const LAYOUT_DESCRIPTOR0: wgpu::BindGroupLayoutDescriptor = wgpu::BindGroupLayoutDescriptor {
         label: Some("LayoutDescriptor0"),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -52,6 +31,16 @@ pub mod bind_groups {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     };
     impl BindGroup0 {
@@ -64,20 +53,16 @@ pub mod bind_groups {
                 layout: &bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Buffer(bindings.dir_buffer),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Buffer(bindings.center_buffer),
-                    },
-                    wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(bindings.pass1_input),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::TextureView(bindings.pass2_output),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Buffer(bindings.low_buffer),
                     },
                 ],
                 label: Some("BindGroup0"),
@@ -136,22 +121,20 @@ pub fn create_pipeline_layout(device: &wgpu::Device) -> wgpu::PipelineLayout {
         immediate_size: 0,
     })
 }
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct CenterData {
-    pub normal_and_mat: [half::f16; 4],
-    pub color_and_pad: [half::f16; 4],
-}
 pub const DEPTH_SCALE_DENSE: f32 = 100f32;
 pub const DEPTH_SCALE_SPARSE: f32 = 50f32;
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct DirData {
-    pub dir_and_length: [half::f16; 4],
-}
 pub const ENTRY_MAIN_DENOISE_PASS2: &str = "main_denoise_pass2";
 pub const K_DIR_GLOSSY: f32 = 20000f32;
 pub const K_DIR_MATTE: f32 = 100f32;
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct LowPixel {
+    pub dir_and_length: [half::f16; 4],
+    pub light_and_noisy: [half::f16; 4],
+    pub normal_and_mat: [half::f16; 4],
+    pub color_and_depth: [half::f16; 4],
+    pub spec_dir: [half::f16; 4],
+}
 pub const MAT_GLOSSY_THRESHOLD: f32 = 0.35f32;
 pub const RADIUS: i32 = 3i32;
 pub const R_EFF_PAD: f32 = 0.5f32;

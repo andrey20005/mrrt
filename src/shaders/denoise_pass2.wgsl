@@ -2,27 +2,26 @@
 // Корзин здесь нет — только похожие направление и длина пути.
 enable f16;
 
-// 8 байт на пиксель: направление луча и длина пути.
-// Статус пикселя кодируется значением w:
-//   > 0  — шумный трассированный путь, w = длина пути;
-//   < 0  — чистый трассированный путь (зеркало, свет, фон), w = -длина пути;
-//   == 0 — освещение не считалось (пиксель пропущен), направления нет.
-struct DirData {
-    dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length / 0 для пропущенного
+// 40 байт на пиксель: все данные низкого разрешения в одном буфере.
+struct LowPixel {
+    // xyz: нормализованное направление отражённого луча; w: знаковая длина пути
+    dir_and_length: vec4<f16>,
+    // xyz: линейный HDR-свет; w: статус пикселя
+    light_and_noisy: vec4<f16>,
+    // xyz: нормаль; w: тип материала t
+    normal_and_mat: vec4<f16>,
+    // xyz: цвет/альбедо; w: глубина до освещаемой точки
+    color_and_depth: vec4<f16>,
+    // xyz: направление зеркального отражения
+    spec_dir: vec4<f16>,
 }
-@binding(4) @group(0) var<storage, read> dir_buffer: array<DirData>;
-
-struct CenterData {
-    normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
-    // xyz: color, w: расстояние до освещаемой точки (используется в Pass 3).
-    color_and_pad: vec4<f16>,
-}
-@binding(5) @group(0) var<storage, read> center_buffer: array<CenterData>;
 
 // Текстура из первого прохода (rgba16float)
 @binding(2) @group(0) var pass1_input: texture_2d<f32>;
 // Выход второго прохода (rgba16float)
 @binding(3) @group(0) var pass2_output: texture_storage_2d<rgba16float, write>;
+// Данные низкого разрешения
+@binding(4) @group(0) var<storage, read> low_buffer: array<LowPixel>;
 
 // Радиус области соседей в шагах сетки (строки dy = -RADIUS..RADIUS).
 // Срез углов и эффективный радиус считаются от него.
@@ -60,7 +59,7 @@ fn main_denoise_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (global_id.x >= dimensions.x || global_id.y >= dimensions.y) { return; }
 
     let idx = global_id.y * dimensions.x + global_id.x;
-    let center_dir_data = dir_buffer[idx];
+    let center_dir_data = low_buffer[idx];
     let center_signed_length = f32(center_dir_data.dir_and_length.w);
 
     // Пропущенные пиксели (w == 0) Pass 2 не обрабатывает.
@@ -74,7 +73,7 @@ fn main_denoise_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     // center_buffer читается один раз на пиксель.
-    let center_data = center_buffer[idx];
+    let center_data = low_buffer[idx];
     let mat_t = clamp(abs(f32(center_data.normal_and_mat.w)), 0.0, 1.0);
     let k_dir = select(K_DIR_GLOSSY, K_DIR_MATTE, mat_t >= MAT_GLOSSY_THRESHOLD);
 
@@ -126,7 +125,7 @@ fn main_denoise_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
             // Сначала читаем и проверяем только dir_buffer — до чтения текстуры.
             // Соседи с w <= 0 (чистые или пропущенные) не используются.
-            let neighbor_dir_data = dir_buffer[n_idx];
+            let neighbor_dir_data = low_buffer[n_idx];
             let signed_length = f32(neighbor_dir_data.dir_and_length.w);
             if (signed_length <= 0.0) { continue; }
 

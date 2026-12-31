@@ -1,29 +1,24 @@
 enable f16;
 
-struct DirData {
+// 40 байт на пиксель: все данные низкого разрешения в одном буфере.
+struct LowPixel {
     // xyz: нормализованное направление отражённого луча; w: знаковая длина пути
     dir_and_length: vec4<f16>,
-}
-
-struct CenterData {
+    // xyz: линейный HDR-свет; w: статус пикселя
+    light_and_noisy: vec4<f16>,
     // xyz: нормаль; w: тип материала t
     normal_and_mat: vec4<f16>,
     // xyz: цвет/альбедо; w: глубина до освещаемой точки
-    color_and_pad: vec4<f16>,
-}
-
-struct LightData {
-    // xyz: линейный HDR-свет; w: статус пикселя
-    light_and_noisy: vec4<f16>,
+    color_and_depth: vec4<f16>,
+    // xyz: направление зеркального отражения
+    spec_dir: vec4<f16>,
 }
 
 @group(0) @binding(3) var pass1_output: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(4) var<storage, read> dir_buffer: array<DirData>;
-@group(0) @binding(5) var<storage, read> center_buffer: array<CenterData>;
-@group(0) @binding(6) var<storage, read> light_buffer: array<LightData>;
+@group(0) @binding(4) var<storage, read> low_buffer: array<LowPixel>;
 
 // Достаточно менять только эту константу (остальные размеры подстроятся сами)
-const RADIUS: i32 = 3;
+const RADIUS: i32 = 5;
 
 const WG_DIM: u32 = 16u;
 const WG_SIZE: u32 = WG_DIM * WG_DIM;
@@ -56,7 +51,7 @@ fn main_denoise_pass1(
         let gy = tile_origin.y + ty;
 
         if (gx >= 0 && gx < i32(dims.x) && gy >= 0 && gy < i32(dims.y)) {
-            tile_dir[i] = dir_buffer[u32(gy) * dims.x + u32(gx)].dir_and_length;
+            tile_dir[i] = low_buffer[u32(gy) * dims.x + u32(gx)].dir_and_length;
         } else {
             // За границами экрана ставим w = 0, чтобы сосед автоматически отбрасывался
             tile_dir[i] = vec4<f16>(0.0h);
@@ -85,13 +80,13 @@ fn main_denoise_pass1(
 
     // w < 0: чистый пиксель (зеркало, свет, фон) — копируем свет без изменений
     if (center_len < 0.0) {
-        let light = vec3<f32>(light_buffer[idx].light_and_noisy.xyz);
+        let light = vec3<f32>(low_buffer[idx].light_and_noisy.xyz);
         textureStore(pass1_output, vec2<i32>(global_id.xy), vec4<f32>(light, 1.0));
         return;
     }
 
     // Определяем строгость направленного фильтра по шероховатости материала (глянец vs матовый)
-    let mat_raw = f32(center_buffer[idx].normal_and_mat.w);
+    let mat_raw = f32(low_buffer[idx].normal_and_mat.w);
     let mat_t = clamp(abs(mat_raw), 0.0, 1.0);
     let k_dir = select(100.0, 20000.0, mat_t < 0.35);
 
@@ -139,7 +134,7 @@ fn main_denoise_pass1(
             let weight = w_spatial * w_len * w_dir;
 
             let gx = u32(i32(global_id.x) + dx);
-            let n_light = vec3<f32>(light_buffer[global_row + gx].light_and_noisy.xyz);
+            let n_light = vec3<f32>(low_buffer[global_row + gx].light_and_noisy.xyz);
 
             sum_light += n_light * weight;
             sum_weight += weight;
@@ -148,7 +143,7 @@ fn main_denoise_pass1(
 
     // Защита от деления на ноль, если все соседи были отброшены
     let final_light = select(
-        vec3<f32>(light_buffer[idx].light_and_noisy.xyz),
+        vec3<f32>(low_buffer[idx].light_and_noisy.xyz),
         sum_light / sum_weight,
         sum_weight > 0.0
     );

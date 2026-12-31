@@ -81,6 +81,143 @@ impl GBuffer {
     }
 }
 
+
+// Ресурсы низкого разрешения: буферы и текстуры освещения/денойзера,
+// а также бинд-группы проходов, которые с ними работают.
+struct LowResState {
+    _low_buffer: wgpu::Buffer,
+    // Промежуточные HDR-текстуры денойзера: Pass 1 -> tex_a -> Pass 2 -> tex_b -> Pass 3.
+    _tex_a: wgpu::Texture,
+    _tex_a_view: wgpu::TextureView,
+    _tex_b: wgpu::Texture,
+    _tex_b_view: wgpu::TextureView,
+    // Итоговый свет низкого разрешения: пишет lighting или Pass 3, читает compositor.
+    _light_texture: wgpu::Texture,
+    _light_texture_view: wgpu::TextureView,
+    bind_group_lighting: lighting::bind_groups::BindGroup0,
+    bind_group_compositor: compositor::bind_groups::BindGroup0,
+    bind_group_denoise_pass1: denoise_pass1::bind_groups::BindGroup0,
+    bind_group_denoise_pass2: denoise_pass2::bind_groups::BindGroup0,
+    bind_group_denoise_pass3: denoise_pass3::bind_groups::BindGroup0,
+}
+
+// Размер сетки низкого разрешения: floor(размер * процент), минимум 1.
+fn low_resolution(width: u32, height: u32, percent: f32) -> (u32, u32) {
+    let w = ((width as f32 * percent) as u32).max(1);
+    let h = ((height as f32 * percent) as u32).max(1);
+    (w, h)
+}
+
+fn create_lowres_texture(device: &wgpu::Device, label: &str, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_lowres_resources(
+    state: &AppState,
+    low_width: u32,
+    low_height: u32,
+    uniform_buffer: &wgpu::Buffer,
+    polygons_buffer: &wgpu::Buffer,
+    bvh_buffer: &wgpu::Buffer,
+    full_dir: &wgpu::Buffer,
+    full_center: &wgpu::Buffer,
+    full_light: &wgpu::Buffer,
+    full_spec: &wgpu::Buffer,
+    full_surface: &wgpu::Buffer,
+    render_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> LowResState {
+    let low_pixels = (low_width * low_height) as u64;
+
+    // Один буфер на пиксель низкого разрешения: 5 * vec4<f16> = 40 байт.
+    let low_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Low Pixel Buffer"),
+        size: low_pixels * 40,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+
+    let tex_a = create_lowres_texture(&state.device, "Denoise Tex A", low_width, low_height);
+    let tex_a_view = tex_a.create_view(&Default::default());
+    let tex_b = create_lowres_texture(&state.device, "Denoise Tex B", low_width, low_height);
+    let tex_b_view = tex_b.create_view(&Default::default());
+    let light_texture = create_lowres_texture(&state.device, "Low Res Light", low_width, low_height);
+    let light_texture_view = light_texture.create_view(&Default::default());
+
+    let bindings_lighting = lighting::bind_groups::BindGroupLayout0 {
+        uf: uniform_buffer.as_entire_buffer_binding(),
+        polygons: polygons_buffer.as_entire_buffer_binding(),
+        bvh: bvh_buffer.as_entire_buffer_binding(),
+        dir_buffer: full_dir.as_entire_buffer_binding(),
+        center_buffer: full_center.as_entire_buffer_binding(),
+        light_buffer: full_light.as_entire_buffer_binding(),
+        spec_buffer: full_spec.as_entire_buffer_binding(),
+        surface_buffer: full_surface.as_entire_buffer_binding(),
+        low_buffer: low_buffer.as_entire_buffer_binding(),
+        lowres_light: &light_texture_view,
+    };
+    let bind_group_lighting = lighting::bind_groups::BindGroup0::from_bindings(&state.device, bindings_lighting);
+
+    let bindings_compositor = compositor::bind_groups::BindGroupLayout0 {
+        dir_buffer: full_dir.as_entire_buffer_binding(),
+        center_buffer: full_center.as_entire_buffer_binding(),
+        light_buffer: full_light.as_entire_buffer_binding(),
+        lowres_light: &light_texture_view,
+        lowres_sampler: sampler,
+        output_texture: render_view,
+    };
+    let bind_group_compositor = compositor::bind_groups::BindGroup0::from_bindings(&state.device, bindings_compositor);
+
+    let bindings_denoise_pass1 = denoise_pass1::bind_groups::BindGroupLayout0 {
+        low_buffer: low_buffer.as_entire_buffer_binding(),
+        pass1_output: &tex_a_view,
+    };
+    let bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
+
+    let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
+        low_buffer: low_buffer.as_entire_buffer_binding(),
+        pass1_input: &tex_a_view,
+        pass2_output: &tex_b_view,
+    };
+    let bind_group_denoise_pass2 = denoise_pass2::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass2);
+
+    let bindings_denoise_pass3 = denoise_pass3::bind_groups::BindGroupLayout0 {
+        low_buffer: low_buffer.as_entire_buffer_binding(),
+        pass2_input: &tex_b_view,
+        lowres_light: &light_texture_view,
+    };
+    let bind_group_denoise_pass3 = denoise_pass3::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass3);
+
+    LowResState {
+        _low_buffer: low_buffer,
+        _tex_a: tex_a,
+        _tex_a_view: tex_a_view,
+        _tex_b: tex_b,
+        _tex_b_view: tex_b_view,
+        _light_texture: light_texture,
+        _light_texture_view: light_texture_view,
+        bind_group_lighting,
+        bind_group_compositor,
+        bind_group_denoise_pass1,
+        bind_group_denoise_pass2,
+        bind_group_denoise_pass3,
+    }
+}
+
 pub struct RayApp {
     // Наши вспомогательные инструменты
     render_texture: RenderTexture,
@@ -100,24 +237,17 @@ pub struct RayApp {
     denoise_pass2_pipeline: wgpu::ComputePipeline,
     denoise_pass3_pipeline: wgpu::ComputePipeline,
     denoise_enabled: bool,
-    // Доля пикселей, для которых считается освещение: 0.1..1.0.
+    // Масштаб разрешения освещения и денойзера: 0.1..1.0.
     lighting_percent: f32,
     
     // Бинд-группы для каждого прохода
     bind_group_primary_raster: primary_raster::bind_groups::BindGroup0,
     bind_group_path_splitter: path_splitter::bind_groups::BindGroup0,
-    bind_group_lighting: lighting::bind_groups::BindGroup0,
-    bind_group_compositor: compositor::bind_groups::BindGroup0,
-    bind_group_denoise_pass1: denoise_pass1::bind_groups::BindGroup0,
-    bind_group_denoise_pass2: denoise_pass2::bind_groups::BindGroup0,
-    bind_group_denoise_pass3: denoise_pass3::bind_groups::BindGroup0,
 
-    // Промежуточные HDR-текстуры между этапами денойзера:
-    // Pass 1 -> tex_a -> Pass 2 -> tex_b -> Pass 3 -> output_texture.
-    denoise_tex_a: wgpu::Texture,
-    denoise_tex_a_view: wgpu::TextureView,
-    denoise_tex_b: wgpu::Texture,
-    denoise_tex_b_view: wgpu::TextureView,
+    // Буферы, текстуры и бинд-группы низкого разрешения (свет + денойзер).
+    lowres: LowResState,
+    // Линейный сэмплер для растягивания освещения на полный экран.
+    lowres_sampler: wgpu::Sampler,
     
     // Буферы с данными сцены и промежуточными результатами трассировки
     uniform_buffer:   wgpu::Buffer,
@@ -146,9 +276,38 @@ pub struct RayApp {
 }
 
 impl RayApp {
-    fn set_lighting_percent(&mut self, percent: f32) {
+    fn set_lighting_percent(&mut self, state: &AppState, percent: f32) {
         self.lighting_percent = percent;
-        println!("💡 Рендер освещения: {}%", (percent * 100.0).round() as u32);
+        self.rebuild_lowres(state);
+        let (v_width, v_height) = self.render_texture.virtual_size();
+        let (low_width, low_height) = low_resolution(v_width, v_height, percent);
+        println!(
+            "💡 Разрешение освещения: {}% ({}x{})",
+            (percent * 100.0).round() as u32,
+            low_width,
+            low_height
+        );
+    }
+
+    // Пересоздаёт буферы/текстуры низкого разрешения и перепривязывает проходы.
+    fn rebuild_lowres(&mut self, state: &AppState) {
+        let (v_width, v_height) = self.render_texture.virtual_size();
+        let (low_width, low_height) = low_resolution(v_width, v_height, self.lighting_percent);
+        self.lowres = create_lowres_resources(
+            state,
+            low_width,
+            low_height,
+            &self.uniform_buffer,
+            &self.polygons_buffer,
+            &self.bvh_buffer,
+            &self.dir_buffer,
+            &self.center_buffer,
+            &self.light_buffer,
+            &self.spec_buffer,
+            &self.surface_buffer,
+            self.render_texture.texture_view(),
+            &self.lowres_sampler,
+        );
     }
 }
 
@@ -270,7 +429,7 @@ impl AppLogic for RayApp {
 
         // --- ПРОМЕЖУТОЧНЫЕ БУФЕРЫ ДЛЯ ПЕРВОГО ПРОХОДА (ДЕНОЙЗЕР) ---
         // Текстура рендера в половине разрешения окна для производительности.
-        let render_texture = RenderTexture::new(state, 1.0);
+        let render_texture = RenderTexture::new(state, 0.6667);
         let (v_width, v_height) = render_texture.virtual_size();
         let pixel_count = (v_width * v_height) as u64;
         
@@ -313,39 +472,6 @@ impl AppLogic for RayApp {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-
-        // Две промежуточные rgba16float-текстуры между тремя проходами денойзера.
-        let denoise_tex_a = state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Denoise Tex A"),
-            size: wgpu::Extent3d {
-                width: v_width,
-                height: v_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let denoise_tex_a_view = denoise_tex_a.create_view(&Default::default());
-
-        let denoise_tex_b = state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Denoise Tex B"),
-            size: wgpu::Extent3d {
-                width: v_width,
-                height: v_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let denoise_tex_b_view = denoise_tex_b.create_view(&Default::default());
 
         let gbuffer = GBuffer::new(&state.device, v_width, v_height);
 
@@ -477,49 +603,31 @@ impl AppLogic for RayApp {
         };
         let bind_group_path_splitter = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
 
-        let bindings_lighting = lighting::bind_groups::BindGroupLayout0 {
-            uf: uniform_buffer.as_entire_buffer_binding(),
-            polygons: polygons_buffer.as_entire_buffer_binding(),
-            bvh: bvh_buffer.as_entire_buffer_binding(),
-            dir_buffer: dir_buffer.as_entire_buffer_binding(),
-            center_buffer: center_buffer.as_entire_buffer_binding(),
-            light_buffer: light_buffer.as_entire_buffer_binding(),
-            spec_buffer: spec_buffer.as_entire_buffer_binding(),
-            surface_buffer: surface_buffer.as_entire_buffer_binding(),
-        };
-        let bind_group_lighting = lighting::bind_groups::BindGroup0::from_bindings(&state.device, bindings_lighting);
-
-        let bindings2 = compositor::bind_groups::BindGroupLayout0 {
-            light_buffer: light_buffer.as_entire_buffer_binding(),
-            center_buffer: center_buffer.as_entire_buffer_binding(),
-            output_texture: render_texture.texture_view(),
-        };
-        let bind_group_compositor = compositor::bind_groups::BindGroup0::from_bindings(&state.device, bindings2);
-
-        let bindings_denoise_pass1 = denoise_pass1::bind_groups::BindGroupLayout0 {
-            dir_buffer: dir_buffer.as_entire_buffer_binding(),
-            center_buffer: center_buffer.as_entire_buffer_binding(),
-            light_buffer: light_buffer.as_entire_buffer_binding(),
-            pass1_output: &denoise_tex_a_view,
-        };
-        let bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
-
-        let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
-            dir_buffer: dir_buffer.as_entire_buffer_binding(),
-            center_buffer: center_buffer.as_entire_buffer_binding(),
-            pass1_input: &denoise_tex_a_view,
-            pass2_output: &denoise_tex_b_view,
-        };
-        let bind_group_denoise_pass2 = denoise_pass2::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass2);
-
-        let bindings_denoise_pass3 = denoise_pass3::bind_groups::BindGroupLayout0 {
-            dir_buffer: dir_buffer.as_entire_buffer_binding(),
-            center_buffer: center_buffer.as_entire_buffer_binding(),
-            spec_buffer: spec_buffer.as_entire_buffer_binding(),
-            pass2_input: &denoise_tex_b_view,
-            output_texture: render_texture.texture_view(),
-        };
-        let bind_group_denoise_pass3 = denoise_pass3::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass3);
+        let lowres_sampler = state.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Low Res Light Linear Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (low_width, low_height) = low_resolution(v_width, v_height, 1.0);
+        let lowres = create_lowres_resources(
+            state,
+            low_width,
+            low_height,
+            &uniform_buffer,
+            &polygons_buffer,
+            &bvh_buffer,
+            &dir_buffer,
+            &center_buffer,
+            &light_buffer,
+            &spec_buffer,
+            &surface_buffer,
+            render_texture.texture_view(),
+            &lowres_sampler,
+        );
 
         let w = state.size.width as f32;
         let h = state.size.height as f32;
@@ -544,15 +652,8 @@ impl AppLogic for RayApp {
             lighting_percent: 1.0,
             bind_group_primary_raster,
             bind_group_path_splitter,
-            bind_group_lighting,
-            bind_group_compositor,
-            bind_group_denoise_pass1,
-            bind_group_denoise_pass2,
-            bind_group_denoise_pass3,
-            denoise_tex_a,
-            denoise_tex_a_view,
-            denoise_tex_b,
-            denoise_tex_b_view,
+            lowres,
+            lowres_sampler,
             uniform_buffer,
             polygons_buffer,
             bvh_buffer,
@@ -617,38 +718,6 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
-        // Пересоздаём промежуточные текстуры денойзера под новый размер
-        self.denoise_tex_a = state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Denoise Tex A"),
-            size: wgpu::Extent3d {
-                width: v_width,
-                height: v_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        self.denoise_tex_a_view = self.denoise_tex_a.create_view(&Default::default());
-
-        self.denoise_tex_b = state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Denoise Tex B"),
-            size: wgpu::Extent3d {
-                width: v_width,
-                height: v_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        self.denoise_tex_b_view = self.denoise_tex_b.create_view(&Default::default());
         self.gbuffer = GBuffer::new(&state.device, v_width, v_height);
 
         let bindings1 = path_splitter::bind_groups::BindGroupLayout0 {
@@ -665,49 +734,7 @@ impl AppLogic for RayApp {
         };
         self.bind_group_path_splitter = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
 
-        let bindings_lighting = lighting::bind_groups::BindGroupLayout0 {
-            uf: self.uniform_buffer.as_entire_buffer_binding(),
-            polygons: self.polygons_buffer.as_entire_buffer_binding(),
-            bvh: self.bvh_buffer.as_entire_buffer_binding(),
-            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
-            center_buffer: self.center_buffer.as_entire_buffer_binding(),
-            light_buffer: self.light_buffer.as_entire_buffer_binding(),
-            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
-            surface_buffer: self.surface_buffer.as_entire_buffer_binding(),
-        };
-        self.bind_group_lighting = lighting::bind_groups::BindGroup0::from_bindings(&state.device, bindings_lighting);
-
-        let bindings2 = compositor::bind_groups::BindGroupLayout0 {
-            light_buffer: self.light_buffer.as_entire_buffer_binding(),
-            center_buffer: self.center_buffer.as_entire_buffer_binding(),
-            output_texture: self.render_texture.texture_view(),
-        };
-        self.bind_group_compositor = compositor::bind_groups::BindGroup0::from_bindings(&state.device, bindings2);
-
-        let bindings_denoise_pass1 = denoise_pass1::bind_groups::BindGroupLayout0 {
-            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
-            center_buffer: self.center_buffer.as_entire_buffer_binding(),
-            light_buffer: self.light_buffer.as_entire_buffer_binding(),
-            pass1_output: &self.denoise_tex_a_view,
-        };
-        self.bind_group_denoise_pass1 = denoise_pass1::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass1);
-
-        let bindings_denoise_pass2 = denoise_pass2::bind_groups::BindGroupLayout0 {
-            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
-            center_buffer: self.center_buffer.as_entire_buffer_binding(),
-            pass1_input: &self.denoise_tex_a_view,
-            pass2_output: &self.denoise_tex_b_view,
-        };
-        self.bind_group_denoise_pass2 = denoise_pass2::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass2);
-
-        let bindings_denoise_pass3 = denoise_pass3::bind_groups::BindGroupLayout0 {
-            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
-            center_buffer: self.center_buffer.as_entire_buffer_binding(),
-            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
-            pass2_input: &self.denoise_tex_b_view,
-            output_texture: self.render_texture.texture_view(),
-        };
-        self.bind_group_denoise_pass3 = denoise_pass3::bind_groups::BindGroup0::from_bindings(&state.device, bindings_denoise_pass3);
+        self.rebuild_lowres(state);
     }
 
     fn handle_input(&mut self, state: &AppState, event: &WindowEvent) -> bool {
@@ -746,16 +773,16 @@ impl AppLogic for RayApp {
                             println!("🎨 Сглаживание: {}. Разрешение: {}x{}", mode, vw, vh);
                             return true;
                         }
-                        PhysicalKey::Code(KeyCode::Digit1) => { self.set_lighting_percent(0.1); return true; }
-                        PhysicalKey::Code(KeyCode::Digit2) => { self.set_lighting_percent(0.2); return true; }
-                        PhysicalKey::Code(KeyCode::Digit3) => { self.set_lighting_percent(0.3); return true; }
-                        PhysicalKey::Code(KeyCode::Digit4) => { self.set_lighting_percent(0.4); return true; }
-                        PhysicalKey::Code(KeyCode::Digit5) => { self.set_lighting_percent(0.5); return true; }
-                        PhysicalKey::Code(KeyCode::Digit6) => { self.set_lighting_percent(0.6); return true; }
-                        PhysicalKey::Code(KeyCode::Digit7) => { self.set_lighting_percent(0.7); return true; }
-                        PhysicalKey::Code(KeyCode::Digit8) => { self.set_lighting_percent(0.8); return true; }
-                        PhysicalKey::Code(KeyCode::Digit9) => { self.set_lighting_percent(0.9); return true; }
-                        PhysicalKey::Code(KeyCode::Digit0) => { self.set_lighting_percent(1.0); return true; }
+                        PhysicalKey::Code(KeyCode::Digit1) => { self.set_lighting_percent(state, 0.1); return true; }
+                        PhysicalKey::Code(KeyCode::Digit2) => { self.set_lighting_percent(state, 0.2); return true; }
+                        PhysicalKey::Code(KeyCode::Digit3) => { self.set_lighting_percent(state, 0.3); return true; }
+                        PhysicalKey::Code(KeyCode::Digit4) => { self.set_lighting_percent(state, 0.4); return true; }
+                        PhysicalKey::Code(KeyCode::Digit5) => { self.set_lighting_percent(state, 0.5); return true; }
+                        PhysicalKey::Code(KeyCode::Digit6) => { self.set_lighting_percent(state, 0.6); return true; }
+                        PhysicalKey::Code(KeyCode::Digit7) => { self.set_lighting_percent(state, 0.7); return true; }
+                        PhysicalKey::Code(KeyCode::Digit8) => { self.set_lighting_percent(state, 0.8); return true; }
+                        PhysicalKey::Code(KeyCode::Digit9) => { self.set_lighting_percent(state, 0.9); return true; }
+                        PhysicalKey::Code(KeyCode::Digit0) => { self.set_lighting_percent(state, 1.0); return true; }
                         _ => {}
                     }
                 }
@@ -790,12 +817,10 @@ impl AppLogic for RayApp {
 
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let (v_width, v_height) = self.render_texture.virtual_size();
-        let total_pixels = v_width * v_height;
-        let lighting_count = ((total_pixels as f32 * self.lighting_percent).round() as u32)
-            .clamp(1, total_pixels.max(1));
+        let (low_width, low_height) = low_resolution(v_width, v_height, self.lighting_percent);
 
         // Формируем uniform-данные кадра: камера, время (для seed генератора)
-        // и параметры трассировки.
+        // и размеры сеток полного и низкого разрешения.
         let uniform_data = path_splitter::Uniform {
             time: elapsed,
             aspect: self.aspect,
@@ -804,11 +829,11 @@ impl AppLogic for RayApp {
             camera_zoom: self.camera.zoom(),
             pixel_size: self.pixel_size,
             background_color: Vec3::splat(0.1),
-            bounces: 1,
-            lighting_percent: self.lighting_percent,
-            lighting_count,
+            bounces: 5,
             screen_width: v_width,
             screen_height: v_height,
+            low_width,
+            low_height,
         };
 
         let mut byte_buffer = encase::UniformBuffer::new(Vec::new());
@@ -817,8 +842,8 @@ impl AppLogic for RayApp {
 
         let workgroup_x = (v_width + 15) / 16;
         let workgroup_y = (v_height + 15) / 16;
-        // Второй шейдер освещения использует workgroup 64.
-        let lighting_workgroups = (lighting_count + 63) / 64;
+        let low_workgroup_x = (low_width + 15) / 16;
+        let low_workgroup_y = (low_height + 15) / 16;
 
         // ==========================================
         // ШАГ 0: РАСТЕРИЗАЦИЯ — первое попадание камерного луча в G-buffer.
@@ -877,7 +902,7 @@ impl AppLogic for RayApp {
         }
 
         // ==========================================
-        // ШАГ 1.5: LIGHTING — шумное освещение только для выбранных пикселей.
+        // ШАГ 1.5: LIGHTING — шумное освещение в низком разрешении.
         // ==========================================
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -885,12 +910,13 @@ impl AppLogic for RayApp {
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.lighting_pipeline);
-            lighting::set_bind_groups(&mut cpass, &self.bind_group_lighting);
-            cpass.dispatch_workgroups(lighting_workgroups, 1, 1);
+            lighting::set_bind_groups(&mut cpass, &self.lowres.bind_group_lighting);
+            cpass.dispatch_workgroups(low_workgroup_x, low_workgroup_y, 1);
         }
 
         // ==========================================
-        // ШАГ 2: ДЕНОЙЗЕР ИЗ ТРЁХ ЭТАПОВ (или простой композитинг, если выключен)
+        // ШАГ 2: ДЕНОЙЗЕР В НИЗКОМ РАЗРЕШЕНИИ (если включён).
+        // Pass 3 пишет HDR-свет в низкоразрешённую текстуру.
         // ==========================================
         if self.denoise_enabled {
             // Этап 1: сглаживание reflected_light в tex_a
@@ -900,39 +926,44 @@ impl AppLogic for RayApp {
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.denoise_pass1_pipeline);
-                denoise_pass1::set_bind_groups(&mut cpass, &self.bind_group_denoise_pass1);
-                cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
+                denoise_pass1::set_bind_groups(&mut cpass, &self.lowres.bind_group_denoise_pass1);
+                cpass.dispatch_workgroups(low_workgroup_x, low_workgroup_y, 1);
             }
 
-            // Этап 2: разреженное сглаживание из tex_a в tex_b
+            // Этап 2: сглаживание из tex_a в tex_b
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Pass 3: Denoise Pass 2"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.denoise_pass2_pipeline);
-                denoise_pass2::set_bind_groups(&mut cpass, &self.bind_group_denoise_pass2);
-                cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
+                denoise_pass2::set_bind_groups(&mut cpass, &self.lowres.bind_group_denoise_pass2);
+                cpass.dispatch_workgroups(low_workgroup_x, low_workgroup_y, 1);
             }
 
-            // Этап 3: сборка 9 корзин по очищенным лучам и финальный композитинг
+            // Этап 3: сборка 9 корзин и запись HDR-света низкого разрешения
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Pass 4: Denoise Pass 3"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.denoise_pass3_pipeline);
-                denoise_pass3::set_bind_groups(&mut cpass, &self.bind_group_denoise_pass3);
-                cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
+                denoise_pass3::set_bind_groups(&mut cpass, &self.lowres.bind_group_denoise_pass3);
+                cpass.dispatch_workgroups(low_workgroup_x, low_workgroup_y, 1);
             }
-        } else {
-            // Простой композитинг без денойзера
+        }
+
+        // ==========================================
+        // ШАГ 3: COMPOSITOR — растягивание освещения на полный экран,
+        // альбедо и tonemapping.
+        // ==========================================
+        {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Pass 2: Compositor"),
+                label: Some("Pass 5: Compositor"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.compositor_pipeline);
-            compositor::set_bind_groups(&mut cpass, &self.bind_group_compositor);
+            compositor::set_bind_groups(&mut cpass, &self.lowres.bind_group_compositor);
             cpass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
         }
 

@@ -1,37 +1,31 @@
 // Проход 3: один раз собирает 9 направленных корзин по уже очищенным лучам
-// и выполняет финальный композитинг (альбедо + tonemapping).
+// и пишет итоговый HDR-свет в текстуру низкого разрешения.
+// Умножение на альбедо и tonemapping делает compositor.
 enable f16;
 
-// 8 байт на пиксель: направление луча и длина пути.
-// Статус пикселя кодируется значением w:
-//   > 0  — шумный трассированный путь, w = длина пути;
-//   < 0  — чистый трассированный путь (зеркало, свет, фон), w = -длина пути;
-//   == 0 — освещение не считалось (пиксель пропущен), направления нет.
-struct DirData {
-    dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length / 0 для пропущенного
+// 40 байт на пиксель: все данные низкого разрешения в одном буфере.
+struct LowPixel {
+    // xyz: нормализованное направление отражённого луча; w: знаковая длина пути
+    dir_and_length: vec4<f16>,
+    // xyz: линейный HDR-свет; w: статус пикселя
+    light_and_noisy: vec4<f16>,
+    // xyz: нормаль; w: тип материала t
+    normal_and_mat: vec4<f16>,
+    // xyz: цвет/альбедо; w: глубина до освещаемой точки
+    color_and_depth: vec4<f16>,
+    // xyz: направление зеркального отражения
+    spec_dir: vec4<f16>,
 }
-@binding(4) @group(0) var<storage, read> dir_buffer: array<DirData>;
-
-struct CenterData {
-    normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
-    // xyz: color, w: расстояние от камеры до освещаемой точки.
-    color_and_pad: vec4<f16>,
-}
-@binding(5) @group(0) var<storage, read> center_buffer: array<CenterData>;
-
-// Направление зеркального отражения (нужно только для полуматовых поверхностей).
-struct SpecData {
-    spec_dir: vec4<f16>, // xyz: mirror reflection dir, w: 0.0
-}
-@binding(7) @group(0) var<storage, read> spec_buffer: array<SpecData>;
 
 // Текстура из второго прохода (rgba16float)
 @binding(2) @group(0) var pass2_input: texture_2d<f32>;
-@binding(3) @group(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
+@binding(3) @group(0) var lowres_light: texture_storage_2d<rgba16float, write>;
+// Данные низкого разрешения
+@binding(4) @group(0) var<storage, read> low_buffer: array<LowPixel>;
 
 // Радиус области соседей в пикселях (шаг 1, без jitter).
 // Срез углов и эффективный радиус считаются от него.
-const RADIUS: i32 = 3;
+const RADIUS: i32 = 5;
 // Добавка к радиусу в эффективном радиусе: R_eff = RADIUS + R_EFF_PAD.
 // В пространственном весе w_spatial = exp(-2 * (dx^2 + dy^2) / R_eff^2).
 const R_EFF_PAD: f32 = 0.5;
@@ -83,33 +77,22 @@ fn add_bin(acc: vec4f, bin: vec4f, cos_weight: f32) -> vec4f {
     return vec4f(acc.rgb + bin.rgb / bin.w * cos_weight, acc.w + cos_weight);
 }
 
-fn ton_mapping(x: vec3f) -> vec3f {
-    return x * 1.2 / (x + vec3f(1.0));
-}
-
 @compute @workgroup_size(16, 16)
 fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let dimensions = textureDimensions(output_texture);
+    let dimensions = textureDimensions(lowres_light);
     if (global_id.x >= dimensions.x || global_id.y >= dimensions.y) { return; }
 
     let idx = global_id.y * dimensions.x + global_id.x;
-    let center_dir_data = dir_buffer[idx];
+    let center_dir_data = low_buffer[idx];
     let center_signed_length = f32(center_dir_data.dir_and_length.w);
 
     // center_buffer читается один раз на пиксель.
-    let center_data = center_buffer[idx];
-    let center_color = vec3f(
-        f32(center_data.color_and_pad.x),
-        f32(center_data.color_and_pad.y),
-        f32(center_data.color_and_pad.z)
-    );
+    let center_data = low_buffer[idx];
 
     // Чистые пиксели пробрасываем без изменений.
     if (center_signed_length < 0.0) {
         let center_irradiance = textureLoad(pass2_input, vec2<i32>(global_id.xy), 0).rgb;
-        let final_color = ton_mapping(center_color * center_irradiance);
-        let clamped_color = max(vec3f(0.0), min(vec3f(1.0), final_color));
-        textureStore(output_texture, vec2<i32>(global_id.xy), vec4f(clamped_color, 1.0));
+        textureStore(lowres_light, vec2<i32>(global_id.xy), vec4f(center_irradiance, 1.0));
         return;
     }
 
@@ -123,7 +106,7 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let mat_t = clamp(abs(f32(center_data.normal_and_mat.w)), 0.0, 1.0);
 
     let center_path_length = max(center_signed_length, 0.0001);
-    let center_depth = max(f32(center_data.color_and_pad.w), 0.0001);
+    let center_depth = max(f32(center_data.color_and_depth.w), 0.0001);
     let r_eff = f32(RADIUS) + R_EFF_PAD;
     let r_eff_sq = r_eff * r_eff;
 
@@ -147,7 +130,7 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var bin_dir8 = center_normal;
 
     if (!is_matte) {
-        let spec_data = spec_buffer[idx].spec_dir;
+        let spec_data = low_buffer[idx].spec_dir;
         let spec_raw = vec3f(f32(spec_data.x), f32(spec_data.y), f32(spec_data.z));
         let spec_len = length(spec_raw);
         let spec_dir = select(center_normal, spec_raw / max(spec_len, 0.0001), spec_len > 0.0001);
@@ -202,7 +185,7 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
             // Сначала читаем и проверяем только dir_buffer — до чтения света.
             // Соседи с w <= 0 (чистые или пропущенные) не используются.
-            let neighbor_dir_data = dir_buffer[n_idx];
+            let neighbor_dir_data = low_buffer[n_idx];
             let signed_length = f32(neighbor_dir_data.dir_and_length.w);
             if (signed_length <= 0.0) { continue; }
 
@@ -216,7 +199,7 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if (is_reconstructed) {
                 // У пропущенного пикселя нет своего направления и длины пути:
                 // отсекаем соседей по нормали, материалу и дистанции до точки.
-                let neighbor_center = center_buffer[n_idx];
+                let neighbor_center = low_buffer[n_idx];
                 let neighbor_normal = vec3f(
                     f32(neighbor_center.normal_and_mat.x),
                     f32(neighbor_center.normal_and_mat.y),
@@ -225,7 +208,7 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 if (dot(center_normal, neighbor_normal) < 0.9) { continue; }
                 let neighbor_mat_t = clamp(abs(f32(neighbor_center.normal_and_mat.w)), 0.0, 1.0);
                 if (abs(mat_t - neighbor_mat_t) > 0.1) { continue; }
-                let neighbor_depth = max(f32(neighbor_center.color_and_pad.w), 0.0001);
+                let neighbor_depth = max(f32(neighbor_center.color_and_depth.w), 0.0001);
                 let diff = neighbor_depth / center_depth - 1.0;
                 w_depth = max(0.0, 1.0 - diff * diff * DEPTH_SCALE);
             } else {
@@ -298,8 +281,5 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
     acc = add_bin(acc, bin8, C_OUTER);
     let final_irradiance = acc.rgb * (norm_cos / max(acc.w, 0.001));
 
-    var final_color = ton_mapping(final_irradiance * center_color);
-    final_color = max(vec3f(0.0), min(vec3f(1.0), final_color));
-
-    textureStore(output_texture, vec2<i32>(global_id.xy), vec4f(final_color, 1.0));
+    textureStore(lowres_light, vec2<i32>(global_id.xy), vec4f(final_irradiance, 1.0));
 }

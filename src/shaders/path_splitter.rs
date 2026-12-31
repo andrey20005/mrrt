@@ -281,10 +281,10 @@ pub struct Uniform {
     pub pixel_size: f32,
     pub background_color: glam::Vec3,
     pub bounces: u32,
-    pub lighting_percent: f32,
-    pub lighting_count: u32,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub low_width: u32,
+    pub low_height: u32,
 }
 pub trait SetBindGroup {
     fn set_bind_group(

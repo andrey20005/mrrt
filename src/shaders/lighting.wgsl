@@ -1,5 +1,6 @@
-// Второй шейдер расчёта освещения: считает шумный свет только для выбранного
-// количества пикселей, равномерно распределённых по экрану.
+// Второй шейдер расчёта освещения. Работает на сетке низкого разрешения:
+// для каждой ячейки выбирает один шумный пиксель полного разрешения,
+// считает для него свет и складывает результат в уменьшенные буферы.
 enable f16;
 
 struct Uniform {
@@ -19,13 +20,12 @@ struct Uniform {
     background_color: vec3f,
     // максимальное число отскоков луча
     bounces: u32,
-    // доля пикселей, для которых считается освещение (0.1..1.0)
-    lighting_percent: f32,
-    // количество пикселей, для которых считается шумное освещение
-    lighting_count: u32,
-    // размер виртуального экрана в пикселях
+    // размер виртуального экрана полного разрешения
     screen_width: u32,
     screen_height: u32,
+    // размер сетки низкого разрешения для освещения и денойзера
+    low_width: u32,
+    low_height: u32,
 }
 @binding(0) @group(0) var<uniform> uf: Uniform;
 
@@ -95,6 +95,23 @@ struct SurfaceData {
     origin_and_bounces: vec4<f32>,
 }
 @binding(9) @group(0) var<storage, read> surface_buffer: array<SurfaceData>;
+
+
+// Уменьшенный пиксель: все данные, нужные денойзеру и компоновке.
+// 40 байт на пиксель: dir, light, normal/mat, color/depth, spec.
+struct LowPixel {
+    dir_and_length: vec4<f16>,
+    light_and_noisy: vec4<f16>,
+    normal_and_mat: vec4<f16>,
+    color_and_depth: vec4<f16>,
+    spec_dir: vec4<f16>,
+}
+// Уменьшенный буфер: в него lighting пишет результат, а денойзер его читает.
+@binding(8) @group(0) var<storage, read_write> low_buffer: array<LowPixel>;
+
+// HDR-текстура низкого разрешения: сырой свет (если денойзер выключен)
+// или свет после денойзера (его перезапишет Pass 3).
+@binding(3) @group(0) var lowres_light: texture_storage_2d<rgba16float, write>;
 
 // --- ГЕНЕРАТОР СЛУЧАЙНЫХ ЧИСЕЛ (PCG-подобный хэш) ---
 var<private> rng_state: u32;
@@ -283,42 +300,89 @@ fn reflect_ray(ro: vec3f, rd: vec3f, rayHit: RayHit) -> RayReflection {
     return RayReflection(hit_color, terminal, newRo, newRd);
 }
 
-// Номер потока второго шейдера -> равномерно распределённый пиксель экрана.
-// i: 0 .. count - 1, count = round(W * H * lighting_percent).
-fn lighting_pixel(i: u32, screen: vec2<u32>, count: u32) -> vec2<u32> {
-    let total = screen.x * screen.y;
-
-    if (count >= total) {
-        return vec2<u32>(i % screen.x, i / screen.x);
-    }
-
-    let step = f32(total) / f32(count);
-    let flat = u32((f32(i) + 0.5) * step);
-
-    return vec2<u32>(flat % screen.x, flat / screen.x);
+// Псевдослучайный выбор внутри ячейки: недорогой хэш по координатам ячейки.
+fn cell_hash(cell: vec2<u32>) -> u32 {
+    var v = cell.x * 1664525u + cell.y * 1013904223u + 374761393u;
+    v = (v ^ (v >> 16u)) * 2246822519u;
+    v = (v ^ (v >> 13u)) * 3266489917u;
+    return v ^ (v >> 16u);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(16, 16)
 fn main_lighting(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let count = uf.lighting_count;
-    if (global_id.x >= count) { return; }
+    let low = vec2<u32>(uf.low_width, uf.low_height);
+    if (global_id.x >= low.x || global_id.y >= low.y) { return; }
 
-    let screen = vec2<u32>(uf.screen_width, uf.screen_height);
-    let pixel = lighting_pixel(global_id.x, screen, count);
-    let idx = pixel.y * screen.x + pixel.x;
+    let full = vec2<u32>(uf.screen_width, uf.screen_height);
+    let low_idx = global_id.y * low.x + global_id.x;
 
-    let center_dir_data = dir_buffer[idx];
-    let status = f32(center_dir_data.dir_and_length.w);
+    // Прямоугольник пикселей полного разрешения, который покрывает эта ячейка.
+    let x0 = (global_id.x * full.x) / low.x;
+    let x1 = max(x0 + 1u, ((global_id.x + 1u) * full.x) / low.x);
+    let y0 = (global_id.y * full.y) / low.y;
+    let y1 = max(y0 + 1u, ((global_id.y + 1u) * full.y) / low.y);
 
-    // Чистые пиксели уже готовы после первого шейдера.
-    if (status < 0.0) { return; }
-    // Освещение считается только для шумных пикселей со статусом 0.
-    if (status != 0.0) { return; }
+    // Считаем шумные пиксели в ячейке (dir.w == 0).
+    var noisy_count = 0u;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let row = y * full.x;
+        for (var x = x0; x < x1; x = x + 1u) {
+            if (f32(dir_buffer[row + x].dir_and_length.w) == 0.0) {
+                noisy_count = noisy_count + 1u;
+            }
+        }
+    }
 
-    // Тот же seed по экранным координатам, что был раньше.
-    rng_state = new_seed(vec4u(bitcast<u32>(uf.time * 0), pixel.x, pixel.y, 0));
+    var src_pixel: vec2<u32>;
+    if (noisy_count > 0u) {
+        // Берём случайный шумный пиксель ячейки.
+        let pick = cell_hash(global_id.xy) % noisy_count;
+        var seen = 0u;
+        src_pixel = vec2<u32>(x0, y0);
+        for (var y = y0; y < y1; y = y + 1u) {
+            let row = y * full.x;
+            for (var x = x0; x < x1; x = x + 1u) {
+                if (f32(dir_buffer[row + x].dir_and_length.w) == 0.0) {
+                    if (seen == pick) {
+                        src_pixel = vec2<u32>(x, y);
+                    }
+                    seen = seen + 1u;
+                }
+            }
+        }
+    } else {
+        // Шумных пикселей нет — ячейка чистая, берём пиксель из её центра.
+        src_pixel = vec2<u32>((x0 + x1) / 2u, (y0 + y1) / 2u);
+    }
 
+    let idx = src_pixel.y * full.x + src_pixel.x;
     let center_data = center_buffer[idx];
+    let spec_data = spec_buffer[idx];
+
+    var pixel: LowPixel;
+    pixel.normal_and_mat = center_data.normal_and_mat;
+    pixel.color_and_depth = center_data.color_and_pad;
+    pixel.spec_dir = spec_data.spec_dir;
+
+    // Чистая ячейка: свет уже готов после path_splitter, копируем как есть.
+    if (noisy_count == 0u) {
+        let clean_dir = dir_buffer[idx];
+        let clean_light = light_buffer[idx];
+        pixel.dir_and_length = clean_dir.dir_and_length;
+        pixel.light_and_noisy = clean_light.light_and_noisy;
+        low_buffer[low_idx] = pixel;
+        let light_rgb = vec3f(
+            f32(clean_light.light_and_noisy.x),
+            f32(clean_light.light_and_noisy.y),
+            f32(clean_light.light_and_noisy.z)
+        );
+        textureStore(lowres_light, vec2<i32>(global_id.xy), vec4f(light_rgb, 1.0));
+        return;
+    }
+
+    // Тот же seed по экранным координатам выбранного пикселя.
+    rng_state = new_seed(vec4u(bitcast<u32>(uf.time * 0), src_pixel.x, src_pixel.y, 0));
+
     let center_normal = normalize(vec3f(
         f32(center_data.normal_and_mat.x),
         f32(center_data.normal_and_mat.y),
@@ -326,8 +390,7 @@ fn main_lighting(@builtin(global_invocation_id) global_id: vec3<u32>) {
     ));
     let mat_t = abs(f32(center_data.normal_and_mat.w));
 
-    let spec_raw = spec_buffer[idx].spec_dir;
-    let spec_vec = vec3f(f32(spec_raw.x), f32(spec_raw.y), f32(spec_raw.z));
+    let spec_vec = vec3f(f32(spec_data.spec_dir.x), f32(spec_data.spec_dir.y), f32(spec_data.spec_dir.z));
     let spec_dir = spec_vec / max(length(spec_vec), 0.0001);
 
     // Первое шумное направление после матовой/глянцевой поверхности.
@@ -367,10 +430,8 @@ fn main_lighting(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     let path_length = max(f32(center_data.color_and_pad.w), 0.0001);
-    dir_buffer[idx] = DirData(
-        vec4<f16>(f16(hit_dir.x), f16(hit_dir.y), f16(hit_dir.z), f16(path_length))
-    );
-    light_buffer[idx] = LightData(
-        vec4<f16>(f16(reflected_light.r), f16(reflected_light.g), f16(reflected_light.b), f16(1.0))
-    );
+    pixel.dir_and_length = vec4<f16>(f16(hit_dir.x), f16(hit_dir.y), f16(hit_dir.z), f16(path_length));
+    pixel.light_and_noisy = vec4<f16>(f16(reflected_light.r), f16(reflected_light.g), f16(reflected_light.b), f16(1.0));
+    low_buffer[low_idx] = pixel;
+    textureStore(lowres_light, vec2<i32>(global_id.xy), vec4f(reflected_light, 1.0));
 }

@@ -12,6 +12,8 @@ pub mod bind_groups {
         pub light_buffer: wgpu::BufferBinding<'a>,
         pub spec_buffer: wgpu::BufferBinding<'a>,
         pub surface_buffer: wgpu::BufferBinding<'a>,
+        pub low_buffer: wgpu::BufferBinding<'a>,
+        pub lowres_light: &'a wgpu::TextureView,
     }
     const LAYOUT_DESCRIPTOR0: wgpu::BindGroupLayoutDescriptor = wgpu::BindGroupLayoutDescriptor {
         label: Some("LayoutDescriptor0"),
@@ -96,6 +98,26 @@ pub mod bind_groups {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            },
         ],
     };
     impl BindGroup0 {
@@ -139,6 +161,14 @@ pub mod bind_groups {
                         binding: 9,
                         resource: wgpu::BindingResource::Buffer(bindings.surface_buffer),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Buffer(bindings.low_buffer),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(bindings.lowres_light),
+                    },
                 ],
                 label: Some("BindGroup0"),
             });
@@ -165,7 +195,7 @@ pub fn set_bind_groups<P: SetBindGroup>(pass: &mut P, bind_group0: &bind_groups:
     bind_group0.set(pass);
 }
 pub mod compute {
-    pub const MAIN_LIGHTING_WORKGROUP_SIZE: [u32; 3] = [64, 1, 1];
+    pub const MAIN_LIGHTING_WORKGROUP_SIZE: [u32; 3] = [16, 16, 1];
     pub fn create_main_lighting_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
         let module = super::create_shader_module(device);
         let layout = super::create_pipeline_layout(device);
@@ -222,6 +252,15 @@ pub struct LightData {
     pub light_and_noisy: [half::f16; 4],
 }
 #[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct LowPixel {
+    pub dir_and_length: [half::f16; 4],
+    pub light_and_noisy: [half::f16; 4],
+    pub normal_and_mat: [half::f16; 4],
+    pub color_and_depth: [half::f16; 4],
+    pub spec_dir: [half::f16; 4],
+}
+#[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]
 pub struct Polygon {
     pub global_to_local: glam::Mat3,
@@ -251,10 +290,10 @@ pub struct Uniform {
     pub pixel_size: f32,
     pub background_color: glam::Vec3,
     pub bounces: u32,
-    pub lighting_percent: f32,
-    pub lighting_count: u32,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub low_width: u32,
+    pub low_height: u32,
 }
 pub trait SetBindGroup {
     fn set_bind_group(
