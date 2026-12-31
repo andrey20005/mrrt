@@ -10,7 +10,8 @@ struct LightData {
 // Ровно 16 байт на пиксель.
 struct CenterData {
     normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
-    color_and_pad: vec4<f16>,   // xyz: color, w: 0.0
+    // xyz: color, w: расстояние до освещаемой точки (здесь не используется).
+    color_and_pad: vec4<f16>,
 }
 @binding(5) @group(0) var<storage, read> center_buffer: array<CenterData>;
 

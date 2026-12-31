@@ -11,6 +11,7 @@ pub mod bind_groups {
         pub center_buffer: wgpu::BufferBinding<'a>,
         pub light_buffer: wgpu::BufferBinding<'a>,
         pub spec_buffer: wgpu::BufferBinding<'a>,
+        pub surface_buffer: wgpu::BufferBinding<'a>,
         pub gbuffer_position: &'a wgpu::TextureView,
         pub gbuffer_poly: &'a wgpu::TextureView,
     }
@@ -88,6 +89,16 @@ pub mod bind_groups {
                 count: None,
             },
             wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
                 binding: 3,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Texture {
@@ -145,6 +156,10 @@ pub mod bind_groups {
                     wgpu::BindGroupEntry {
                         binding: 8,
                         resource: wgpu::BindingResource::Buffer(bindings.spec_buffer),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::Buffer(bindings.surface_buffer),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -252,6 +267,11 @@ pub struct SpecData {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]
+pub struct SurfaceData {
+    pub origin_and_bounces: glam::Vec4,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, encase :: ShaderType)]
 pub struct Uniform {
     pub time: f32,
     pub aspect: glam::Vec2,
@@ -261,6 +281,10 @@ pub struct Uniform {
     pub pixel_size: f32,
     pub background_color: glam::Vec3,
     pub bounces: u32,
+    pub lighting_percent: f32,
+    pub lighting_count: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
 }
 pub trait SetBindGroup {
     fn set_bind_group(

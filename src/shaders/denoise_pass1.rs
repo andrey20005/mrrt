@@ -4,14 +4,24 @@ pub mod bind_groups {
     pub struct BindGroup0(wgpu::BindGroup);
     #[derive(Debug)]
     pub struct BindGroupLayout0<'a> {
+        pub pass1_output: &'a wgpu::TextureView,
         pub dir_buffer: wgpu::BufferBinding<'a>,
         pub center_buffer: wgpu::BufferBinding<'a>,
         pub light_buffer: wgpu::BufferBinding<'a>,
-        pub pass1_output: &'a wgpu::TextureView,
     }
     const LAYOUT_DESCRIPTOR0: wgpu::BindGroupLayoutDescriptor = wgpu::BindGroupLayoutDescriptor {
         label: Some("LayoutDescriptor0"),
         entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            },
             wgpu::BindGroupLayoutEntry {
                 binding: 4,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -42,16 +52,6 @@ pub mod bind_groups {
                 },
                 count: None,
             },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-                count: None,
-            },
         ],
     };
     impl BindGroup0 {
@@ -64,6 +64,10 @@ pub mod bind_groups {
                 layout: &bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(bindings.pass1_output),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::Buffer(bindings.dir_buffer),
                     },
@@ -74,10 +78,6 @@ pub mod bind_groups {
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::Buffer(bindings.light_buffer),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(bindings.pass1_output),
                     },
                 ],
                 label: Some("BindGroup0"),
@@ -142,22 +142,23 @@ pub struct CenterData {
     pub normal_and_mat: [half::f16; 4],
     pub color_and_pad: [half::f16; 4],
 }
-pub const DEPTH_SCALE: f32 = 100f32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct DirData {
     pub dir_and_length: [half::f16; 4],
 }
 pub const ENTRY_MAIN_DENOISE_PASS1: &str = "main_denoise_pass1";
-pub const K_DIR_GLOSSY: f32 = 20000f32;
-pub const K_DIR_MATTE: f32 = 100f32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct LightData {
     pub light_and_noisy: [half::f16; 4],
 }
-pub const MAT_GLOSSY_THRESHOLD: f32 = 0.35f32;
-pub const RADIUS: i32 = 2i32;
+pub const RADIUS: i32 = 3i32;
+pub const SPATIAL_DECAY: f32 = -0.11111111f32;
+pub const TILE_DIM: u32 = 22u32;
+pub const TILE_SIZE: u32 = 484u32;
+pub const WG_DIM: u32 = 16u32;
+pub const WG_SIZE: u32 = 256u32;
 pub trait SetBindGroup {
     fn set_bind_group(
         &mut self,

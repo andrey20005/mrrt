@@ -1,131 +1,157 @@
-// Проход 1: пространственное сглаживание reflected_light среди соседей
-// с похожим направлением и длиной пути. Корзин здесь нет.
 enable f16;
 
-// 8 байт на пиксель: направление луча и длина пути.
-// Знак длины пути кодирует шумность: положительная — шумный путь, отрицательная — чистый.
 struct DirData {
-    dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length
+    // xyz: нормализованное направление отражённого луча; w: знаковая длина пути
+    dir_and_length: vec4<f16>,
 }
-@binding(4) @group(0) var<storage, read> dir_buffer: array<DirData>;
 
 struct CenterData {
-    normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
-    color_and_pad: vec4<f16>,   // xyz: color, w: 0.0
+    // xyz: нормаль; w: тип материала t
+    normal_and_mat: vec4<f16>,
+    // xyz: цвет/альбедо; w: глубина до освещаемой точки
+    color_and_pad: vec4<f16>,
 }
-@binding(5) @group(0) var<storage, read> center_buffer: array<CenterData>;
 
-// 8 байт на пиксель: отражённый свет и флаг шума.
 struct LightData {
-    light_and_noisy: vec4<f16>, // xyz: reflected_light, w: has_noisy
+    // xyz: линейный HDR-свет; w: статус пикселя
+    light_and_noisy: vec4<f16>,
 }
-@binding(6) @group(0) var<storage, read> light_buffer: array<LightData>;
 
-// Выход первого прохода — очищенный свет в HDR-текстуру.
-@binding(3) @group(0) var pass1_output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var pass1_output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var<storage, read> dir_buffer: array<DirData>;
+@group(0) @binding(5) var<storage, read> center_buffer: array<CenterData>;
+@group(0) @binding(6) var<storage, read> light_buffer: array<LightData>;
 
-// Радиус окна в пикселях: перебор идёт квадратом (2*RADIUS+1) x (2*RADIUS+1).
-const RADIUS: i32 = 2;
-// R_eff = RADIUS * sqrt(2), квадрат — 2 * RADIUS^2.
-// Считается от RADIUS, чтобы радиус можно было менять без ручной правки веса.
-// Чувствительность к разнице длины пути:
-// w_depth = max(0, 1 - diff^2 * DEPTH_SCALE). Больше — строже (быстрее отсекает).
-const DEPTH_SCALE: f32 = 100.0;
-// Порог "матовости": mat_t < 0.35 — глянцевые (строгий k_dir), иначе матовые.
-const MAT_GLOSSY_THRESHOLD: f32 = 0.35;
-// Коэффициент в w_dir = 1 - k_dir * (1 - cos)^3:
-// для матовых 100 (широкий конус направлений),
-// для глянцевых 20000 (почти точное совпадение направлений).
-const K_DIR_MATTE: f32 = 100.0;
-const K_DIR_GLOSSY: f32 = 20000.0;
+// Достаточно менять только эту константу (остальные размеры подстроятся сами)
+const RADIUS: i32 = 3;
+
+const WG_DIM: u32 = 16u;
+const WG_SIZE: u32 = WG_DIM * WG_DIM;
+const TILE_DIM: u32 = WG_DIM + u32(RADIUS) * 2u;
+const TILE_SIZE: u32 = TILE_DIM * TILE_DIM;
+
+// Коэффициент -2 / (2 * RADIUS^2) = -1 / RADIUS^2 для экспоненты пространственного веса
+const SPATIAL_DECAY: f32 = -1.0 / f32(RADIUS * RADIUS);
+
+// Кэш dir_buffer в разделяемой памяти воркгруппы под текущий RADIUS
+var<workgroup> tile_dir: array<vec4<f16>, TILE_SIZE>;
 
 @compute @workgroup_size(16, 16)
-fn main_denoise_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let dimensions = textureDimensions(pass1_output);
-    if (global_id.x >= dimensions.x || global_id.y >= dimensions.y) { return; }
+fn main_denoise_pass1(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+    @builtin(workgroup_id) group_id: vec3<u32>,
+) {
+    let dims = textureDimensions(pass1_output);
 
-    let idx = global_id.y * dimensions.x + global_id.x;
-    let center_dir_data = dir_buffer[idx];
-    let center_signed_length = f32(center_dir_data.dir_and_length.w);
+    // Координаты левого верхнего угла тайла в глобальном пространстве кадра
+    let tile_origin = vec2<i32>(group_id.xy * WG_DIM) - vec2<i32>(RADIUS);
 
-    // Чистые пиксели (зеркала, прямой свет, фон) пробрасываем без изменений.
-    if (center_signed_length < 0.0) {
-        let center_light = light_buffer[idx];
-        let center_reflected = vec3f(
-            f32(center_light.light_and_noisy.x),
-            f32(center_light.light_and_noisy.y),
-            f32(center_light.light_and_noisy.z)
-        );
-        textureStore(pass1_output, vec2<i32>(global_id.xy), vec4f(center_reflected, 1.0));
-        return;
-    }
+    // Кооперативная загрузка тайла в shared-память силами 256 потоков группы
+    for (var i = local_idx; i < TILE_SIZE; i += WG_SIZE) {
+        let tx = i32(i % TILE_DIM);
+        let ty = i32(i / TILE_DIM);
+        let gx = tile_origin.x + tx;
+        let gy = tile_origin.y + ty;
 
-    // center_buffer читается один раз на пиксель.
-    let center_data = center_buffer[idx];
-    let mat_t = clamp(abs(f32(center_data.normal_and_mat.w)), 0.0, 1.0);
-    let k_dir = select(K_DIR_GLOSSY, K_DIR_MATTE, mat_t >= MAT_GLOSSY_THRESHOLD);
-
-    let center_path_length = max(center_signed_length, 0.0001);
-    let center_dir = normalize(vec3f(
-        f32(center_dir_data.dir_and_length.x),
-        f32(center_dir_data.dir_and_length.y),
-        f32(center_dir_data.dir_and_length.z)
-    ));
-
-    let r_eff_sq = 2.0 * f32(RADIUS * RADIUS);
-
-    var accum = vec3f(0.0);
-    var weight_sum = 0.0;
-
-    // 5x5, шаг 1, R_eff^2 = 8.0.
-    for (var dy = -RADIUS; dy <= RADIUS; dy = dy + 1) {
-        for (var dx = -RADIUS; dx <= RADIUS; dx = dx + 1) {
-            let nx = i32(global_id.x) + dx;
-            let ny = i32(global_id.y) + dy;
-
-            if (nx < 0 || ny < 0 || nx >= i32(dimensions.x) || ny >= i32(dimensions.y)) {
-                continue;
-            }
-
-            let n_idx = u32(ny) * dimensions.x + u32(nx);
-
-            // Сначала читаем и проверяем только dir_buffer — до чтения света.
-            let neighbor_dir_data = dir_buffer[n_idx];
-            let signed_length = f32(neighbor_dir_data.dir_and_length.w);
-            if (signed_length < 0.0) { continue; }
-
-            let neighbor_dir = vec3f(
-                f32(neighbor_dir_data.dir_and_length.x),
-                f32(neighbor_dir_data.dir_and_length.y),
-                f32(neighbor_dir_data.dir_and_length.z)
-            );
-
-            let cos_dir = clamp(dot(center_dir, neighbor_dir), -1.0, 1.0);
-            let d = 1.0 - cos_dir;
-            let w_dir = 1.0 - k_dir * d * d * d;
-            if (w_dir <= 0.0) { continue; }
-
-            let neighbor_path_length = max(signed_length, 0.0001);
-            let diff = neighbor_path_length / center_path_length - 1.0;
-            let w_depth = max(0.0, 1.0 - diff * diff * DEPTH_SCALE);
-            if (w_depth <= 0.0) { continue; }
-
-            let w_spatial = exp(-2.0 * f32(dx * dx + dy * dy) / r_eff_sq);
-            let weight = w_spatial * w_depth * w_dir;
-            if (weight <= 0.0001) { continue; }
-
-            let neighbor_light = light_buffer[n_idx];
-            let neighbor_reflected = vec3f(
-                f32(neighbor_light.light_and_noisy.x),
-                f32(neighbor_light.light_and_noisy.y),
-                f32(neighbor_light.light_and_noisy.z)
-            );
-
-            accum += neighbor_reflected * weight;
-            weight_sum += weight;
+        if (gx >= 0 && gx < i32(dims.x) && gy >= 0 && gy < i32(dims.y)) {
+            tile_dir[i] = dir_buffer[u32(gy) * dims.x + u32(gx)].dir_and_length;
+        } else {
+            // За границами экрана ставим w = 0, чтобы сосед автоматически отбрасывался
+            tile_dir[i] = vec4<f16>(0.0h);
         }
     }
 
-    let irradiance = accum / max(weight_sum, 0.001);
-    textureStore(pass1_output, vec2<i32>(global_id.xy), vec4f(irradiance, 1.0));
+    workgroupBarrier();
+
+    // Отсекаем потоки за пределами виртуального экрана
+    if (global_id.x >= dims.x || global_id.y >= dims.y) {
+        return;
+    }
+
+    // Локальные координаты центрального пикселя внутри тайла
+    let lx = local_id.x + u32(RADIUS);
+    let ly = local_id.y + u32(RADIUS);
+    let center_dir_data = vec4<f32>(tile_dir[ly * TILE_DIM + lx]);
+    let center_len = center_dir_data.w;
+
+    // w == 0: шумный пиксель без сэмпла освещения — ничего не пишем
+    if (center_len == 0.0) {
+        return;
+    }
+
+    let idx = global_id.y * dims.x + global_id.x;
+
+    // w < 0: чистый пиксель (зеркало, свет, фон) — копируем свет без изменений
+    if (center_len < 0.0) {
+        let light = vec3<f32>(light_buffer[idx].light_and_noisy.xyz);
+        textureStore(pass1_output, vec2<i32>(global_id.xy), vec4<f32>(light, 1.0));
+        return;
+    }
+
+    // Определяем строгость направленного фильтра по шероховатости материала (глянец vs матовый)
+    let mat_raw = f32(center_buffer[idx].normal_and_mat.w);
+    let mat_t = clamp(abs(mat_raw), 0.0, 1.0);
+    let k_dir = select(100.0, 20000.0, mat_t < 0.35);
+
+    // Нормализуем направление центрального пикселя (в буфере оно хранится в f16)
+    let center_dir = normalize(center_dir_data.xyz);
+    let inv_center_len = 1.0 / center_len;
+
+    var sum_light = vec3<f32>(0.0);
+    var sum_weight = 0.0;
+
+    // Проход по окну вокруг центрального пикселя
+    for (var dy = -RADIUS; dy <= RADIUS; dy += 1) {
+        let sy = u32(i32(ly) + dy);
+        let tile_row = sy * TILE_DIM;
+        let dy2 = dy * dy;
+        let gy = u32(i32(global_id.y) + dy);
+        let global_row = gy * dims.x;
+
+        for (var dx = -RADIUS; dx <= RADIUS; dx += 1) {
+            let sx = u32(i32(lx) + dx);
+            let n_dir_data = vec4<f32>(tile_dir[tile_row + sx]);
+            let n_len = n_dir_data.w;
+
+            // Отбрасываем чистые пиксели и пиксели без сэмпла до чтения light_buffer
+            if (n_len <= 0.0) {
+                continue;
+            }
+
+            // Вес по разнице длин путей от камеры
+            let len_diff = n_len * inv_center_len - 1.0;
+            let w_len = 1.0 - len_diff * len_diff * 100.0;
+            if (w_len <= 0.0) {
+                continue;
+            }
+
+            // Вес по углу между отражёнными лучами
+            let cos_theta = dot(center_dir, n_dir_data.xyz);
+            let one_minus_cos = max(0.0, 1.0 - cos_theta);
+            let w_dir = 1.0 - k_dir * (one_minus_cos * one_minus_cos * one_minus_cos);
+            if (w_dir <= 0.0) {
+                continue;
+            }
+
+            let w_spatial = exp(f32(dx * dx + dy2) * SPATIAL_DECAY);
+            let weight = w_spatial * w_len * w_dir;
+
+            let gx = u32(i32(global_id.x) + dx);
+            let n_light = vec3<f32>(light_buffer[global_row + gx].light_and_noisy.xyz);
+
+            sum_light += n_light * weight;
+            sum_weight += weight;
+        }
+    }
+
+    // Защита от деления на ноль, если все соседи были отброшены
+    let final_light = select(
+        vec3<f32>(light_buffer[idx].light_and_noisy.xyz),
+        sum_light / sum_weight,
+        sum_weight > 0.0
+    );
+
+    textureStore(pass1_output, vec2<i32>(global_id.xy), vec4<f32>(final_light, 1.0));
 }

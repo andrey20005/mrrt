@@ -3,15 +3,19 @@
 enable f16;
 
 // 8 байт на пиксель: направление луча и длина пути.
-// Знак длины пути кодирует шумность: положительная — шумный путь, отрицательная — чистый.
+// Статус пикселя кодируется значением w:
+//   > 0  — шумный трассированный путь, w = длина пути;
+//   < 0  — чистый трассированный путь (зеркало, свет, фон), w = -длина пути;
+//   == 0 — освещение не считалось (пиксель пропущен), направления нет.
 struct DirData {
-    dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length
+    dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length / 0 для пропущенного
 }
 @binding(4) @group(0) var<storage, read> dir_buffer: array<DirData>;
 
 struct CenterData {
     normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
-    color_and_pad: vec4<f16>,   // xyz: color, w: 0.0
+    // xyz: color, w: расстояние до освещаемой точки (используется в Pass 3).
+    color_and_pad: vec4<f16>,
 }
 @binding(5) @group(0) var<storage, read> center_buffer: array<CenterData>;
 
@@ -29,7 +33,7 @@ const R_EFF_PAD: f32 = 0.5;
 // Шаг сетки соседей: 4 для матовых (разреженный, дальний захват),
 // 1 для глянцевых (mat_t < 0.35) — плотный.
 const STRIDE_DEFAULT: i32 = 4;
-const STRIDE_GLOSSY: i32 = 1;
+const STRIDE_GLOSSY: i32 = 2;
 // Порог "матовости": ниже — глянцевые (плотный шаг, строгий k_dir).
 const MAT_GLOSSY_THRESHOLD: f32 = 0.35;
 // Чувствительность w_depth к разнице длины пути:
@@ -58,6 +62,9 @@ fn main_denoise_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.y * dimensions.x + global_id.x;
     let center_dir_data = dir_buffer[idx];
     let center_signed_length = f32(center_dir_data.dir_and_length.w);
+
+    // Пропущенные пиксели (w == 0) Pass 2 не обрабатывает.
+    if (center_signed_length == 0.0) { return; }
 
     // Чистые пиксели пробрасываем без изменений.
     if (center_signed_length < 0.0) {
@@ -118,9 +125,10 @@ fn main_denoise_pass2(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let n_idx = u32(ny) * dimensions.x + u32(nx);
 
             // Сначала читаем и проверяем только dir_buffer — до чтения текстуры.
+            // Соседи с w <= 0 (чистые или пропущенные) не используются.
             let neighbor_dir_data = dir_buffer[n_idx];
             let signed_length = f32(neighbor_dir_data.dir_and_length.w);
-            if (signed_length < 0.0) { continue; }
+            if (signed_length <= 0.0) { continue; }
 
             let neighbor_dir = vec3f(
                 f32(neighbor_dir_data.dir_and_length.x),

@@ -3,15 +3,19 @@
 enable f16;
 
 // 8 байт на пиксель: направление луча и длина пути.
-// Знак длины пути кодирует шумность: положительная — шумный путь, отрицательная — чистый.
+// Статус пикселя кодируется значением w:
+//   > 0  — шумный трассированный путь, w = длина пути;
+//   < 0  — чистый трассированный путь (зеркало, свет, фон), w = -длина пути;
+//   == 0 — освещение не считалось (пиксель пропущен), направления нет.
 struct DirData {
-    dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length
+    dir_and_length: vec4<f16>, // xyz: hit_dir, w: signed path_length / 0 для пропущенного
 }
 @binding(4) @group(0) var<storage, read> dir_buffer: array<DirData>;
 
 struct CenterData {
     normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
-    color_and_pad: vec4<f16>,   // xyz: color, w: 0.0
+    // xyz: color, w: расстояние от камеры до освещаемой точки.
+    color_and_pad: vec4<f16>,
 }
 @binding(5) @group(0) var<storage, read> center_buffer: array<CenterData>;
 
@@ -27,7 +31,7 @@ struct SpecData {
 
 // Радиус области соседей в пикселях (шаг 1, без jitter).
 // Срез углов и эффективный радиус считаются от него.
-const RADIUS: i32 = 4;
+const RADIUS: i32 = 3;
 // Добавка к радиусу в эффективном радиусе: R_eff = RADIUS + R_EFF_PAD.
 // В пространственном весе w_spatial = exp(-2 * (dx^2 + dy^2) / R_eff^2).
 const R_EFF_PAD: f32 = 0.5;
@@ -109,6 +113,8 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
+    let is_reconstructed = center_signed_length == 0.0;
+
     let center_normal = normalize(vec3f(
         f32(center_data.normal_and_mat.x),
         f32(center_data.normal_and_mat.y),
@@ -117,6 +123,7 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let mat_t = clamp(abs(f32(center_data.normal_and_mat.w)), 0.0, 1.0);
 
     let center_path_length = max(center_signed_length, 0.0001);
+    let center_depth = max(f32(center_data.color_and_pad.w), 0.0001);
     let r_eff = f32(RADIUS) + R_EFF_PAD;
     let r_eff_sq = r_eff * r_eff;
 
@@ -194,9 +201,10 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let n_idx = u32(ny) * dimensions.x + u32(nx);
 
             // Сначала читаем и проверяем только dir_buffer — до чтения света.
+            // Соседи с w <= 0 (чистые или пропущенные) не используются.
             let neighbor_dir_data = dir_buffer[n_idx];
             let signed_length = f32(neighbor_dir_data.dir_and_length.w);
-            if (signed_length < 0.0) { continue; }
+            if (signed_length <= 0.0) { continue; }
 
             let neighbor_dir = vec3f(
                 f32(neighbor_dir_data.dir_and_length.x),
@@ -204,9 +212,27 @@ fn main_denoise_pass3(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 f32(neighbor_dir_data.dir_and_length.z)
             );
 
-            let neighbor_path_length = max(signed_length, 0.0001);
-            let diff = neighbor_path_length / center_path_length - 1.0;
-            let w_depth = max(0.0, 1.0 - diff * diff * DEPTH_SCALE);
+            var w_depth: f32;
+            if (is_reconstructed) {
+                // У пропущенного пикселя нет своего направления и длины пути:
+                // отсекаем соседей по нормали, материалу и дистанции до точки.
+                let neighbor_center = center_buffer[n_idx];
+                let neighbor_normal = vec3f(
+                    f32(neighbor_center.normal_and_mat.x),
+                    f32(neighbor_center.normal_and_mat.y),
+                    f32(neighbor_center.normal_and_mat.z)
+                );
+                if (dot(center_normal, neighbor_normal) < 0.9) { continue; }
+                let neighbor_mat_t = clamp(abs(f32(neighbor_center.normal_and_mat.w)), 0.0, 1.0);
+                if (abs(mat_t - neighbor_mat_t) > 0.1) { continue; }
+                let neighbor_depth = max(f32(neighbor_center.color_and_pad.w), 0.0001);
+                let diff = neighbor_depth / center_depth - 1.0;
+                w_depth = max(0.0, 1.0 - diff * diff * DEPTH_SCALE);
+            } else {
+                let neighbor_path_length = max(signed_length, 0.0001);
+                let diff = neighbor_path_length / center_path_length - 1.0;
+                w_depth = max(0.0, 1.0 - diff * diff * DEPTH_SCALE);
+            }
             if (w_depth <= 0.0) { continue; }
 
             // Определяем корзину до чтения света.

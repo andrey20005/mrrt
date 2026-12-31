@@ -156,7 +156,7 @@ pub const MAT_GLOSSY_THRESHOLD: f32 = 0.35f32;
 pub const RADIUS: i32 = 3i32;
 pub const R_EFF_PAD: f32 = 0.5f32;
 pub const STRIDE_DEFAULT: i32 = 4i32;
-pub const STRIDE_GLOSSY: i32 = 1i32;
+pub const STRIDE_GLOSSY: i32 = 2i32;
 pub trait SetBindGroup {
     fn set_bind_group(
         &mut self,

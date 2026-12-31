@@ -169,7 +169,7 @@ pub struct DirData {
 pub const ENTRY_MAIN_DENOISE_PASS3: &str = "main_denoise_pass3";
 pub const K_INNER: f32 = 0.515388f32;
 pub const K_OUTER: f32 = 1.425219f32;
-pub const RADIUS: i32 = 4i32;
+pub const RADIUS: i32 = 3i32;
 pub const R_EFF_PAD: f32 = 0.5f32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq)]

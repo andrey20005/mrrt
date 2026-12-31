@@ -9,7 +9,7 @@ use crate::fps_counter::FrameTimeCounter;
 use crate::polygon::{Polygon, PolygonSliceExt};
 use crate::bvh::{self, BvhNode};
 use crate::obj_parser;
-use crate::shaders::{path_splitter, compositor, denoise_pass1, denoise_pass2, denoise_pass3, primary_raster};
+use crate::shaders::{path_splitter, lighting, compositor, denoise_pass1, denoise_pass2, denoise_pass3, primary_raster};
 use crate::texture_mapping::{RenderTexture, TextureMapping};
 
 // G-buffer для первого попадания камерного луча, заполняется растеризацией.
@@ -94,15 +94,19 @@ pub struct RayApp {
 
     // Вычислительные пайплайны: трассировка, простой композитинг и денойзер из трёх этапов
     path_splitter_pipeline: wgpu::ComputePipeline,
+    lighting_pipeline: wgpu::ComputePipeline,
     compositor_pipeline: wgpu::ComputePipeline,
     denoise_pass1_pipeline: wgpu::ComputePipeline,
     denoise_pass2_pipeline: wgpu::ComputePipeline,
     denoise_pass3_pipeline: wgpu::ComputePipeline,
     denoise_enabled: bool,
+    // Доля пикселей, для которых считается освещение: 0.1..1.0.
+    lighting_percent: f32,
     
     // Бинд-группы для каждого прохода
     bind_group_primary_raster: primary_raster::bind_groups::BindGroup0,
     bind_group_path_splitter: path_splitter::bind_groups::BindGroup0,
+    bind_group_lighting: lighting::bind_groups::BindGroup0,
     bind_group_compositor: compositor::bind_groups::BindGroup0,
     bind_group_denoise_pass1: denoise_pass1::bind_groups::BindGroup0,
     bind_group_denoise_pass2: denoise_pass2::bind_groups::BindGroup0,
@@ -125,6 +129,8 @@ pub struct RayApp {
     center_buffer:    wgpu::Buffer,
     light_buffer:     wgpu::Buffer,
     spec_buffer:      wgpu::Buffer,
+    // Данные для второго шейдера освещения: начало вторичного луча и оставшиеся отскоки.
+    surface_buffer:   wgpu::Buffer,
     
     camera: Camera,
     
@@ -137,6 +143,13 @@ pub struct RayApp {
     fps_counter:        FrameTimeCounter,
     last_frame_instant: std::time::Instant,
     time_accumulator:   f32,
+}
+
+impl RayApp {
+    fn set_lighting_percent(&mut self, percent: f32) {
+        self.lighting_percent = percent;
+        println!("💡 Рендер освещения: {}%", (percent * 100.0).round() as u32);
+    }
 }
 
 impl AppLogic for RayApp {
@@ -257,7 +270,7 @@ impl AppLogic for RayApp {
 
         // --- ПРОМЕЖУТОЧНЫЕ БУФЕРЫ ДЛЯ ПЕРВОГО ПРОХОДА (ДЕНОЙЗЕР) ---
         // Текстура рендера в половине разрешения окна для производительности.
-        let render_texture = RenderTexture::new(state, 0.5);
+        let render_texture = RenderTexture::new(state, 1.0);
         let (v_width, v_height) = render_texture.virtual_size();
         let pixel_count = (v_width * v_height) as u64;
         
@@ -289,6 +302,14 @@ impl AppLogic for RayApp {
         let spec_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Spec Buffer"),
             size: pixel_count * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        // Данные для второго шейдера освещения: 16 байт на пиксель.
+        let surface_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Surface Buffer"),
+            size: pixel_count * 16,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -390,6 +411,15 @@ impl AppLogic for RayApp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+
+        let lighting_pipeline = state.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Lighting Pipeline"),
+            layout: Some(&lighting::create_pipeline_layout(&state.device)),
+            module: &lighting::create_shader_module(&state.device),
+            entry_point: Some(lighting::ENTRY_MAIN_LIGHTING),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
         
         let compositor_layout = compositor::create_pipeline_layout(&state.device);
         let compositor_module = compositor::create_shader_module(&state.device);
@@ -441,10 +471,23 @@ impl AppLogic for RayApp {
             center_buffer: center_buffer.as_entire_buffer_binding(),
             light_buffer: light_buffer.as_entire_buffer_binding(),
             spec_buffer: spec_buffer.as_entire_buffer_binding(),
+            surface_buffer: surface_buffer.as_entire_buffer_binding(),
             gbuffer_position: &gbuffer.position_view,
             gbuffer_poly: &gbuffer.poly_view,
         };
         let bind_group_path_splitter = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
+
+        let bindings_lighting = lighting::bind_groups::BindGroupLayout0 {
+            uf: uniform_buffer.as_entire_buffer_binding(),
+            polygons: polygons_buffer.as_entire_buffer_binding(),
+            bvh: bvh_buffer.as_entire_buffer_binding(),
+            dir_buffer: dir_buffer.as_entire_buffer_binding(),
+            center_buffer: center_buffer.as_entire_buffer_binding(),
+            light_buffer: light_buffer.as_entire_buffer_binding(),
+            spec_buffer: spec_buffer.as_entire_buffer_binding(),
+            surface_buffer: surface_buffer.as_entire_buffer_binding(),
+        };
+        let bind_group_lighting = lighting::bind_groups::BindGroup0::from_bindings(&state.device, bindings_lighting);
 
         let bindings2 = compositor::bind_groups::BindGroupLayout0 {
             light_buffer: light_buffer.as_entire_buffer_binding(),
@@ -492,13 +535,16 @@ impl AppLogic for RayApp {
             primary_vertex_count,
             gbuffer,
             path_splitter_pipeline,
+            lighting_pipeline,
             compositor_pipeline,
             denoise_pass1_pipeline,
             denoise_pass2_pipeline,
             denoise_pass3_pipeline,
             denoise_enabled: true,
+            lighting_percent: 1.0,
             bind_group_primary_raster,
             bind_group_path_splitter,
+            bind_group_lighting,
             bind_group_compositor,
             bind_group_denoise_pass1,
             bind_group_denoise_pass2,
@@ -514,6 +560,7 @@ impl AppLogic for RayApp {
             center_buffer,
             light_buffer,
             spec_buffer,
+            surface_buffer,
             camera,
             start_time: std::time::Instant::now(),
             aspect,
@@ -563,6 +610,13 @@ impl AppLogic for RayApp {
             mapped_at_creation: false,
         });
 
+        self.surface_buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Surface Buffer"),
+            size: pixel_count * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
         // Пересоздаём промежуточные текстуры денойзера под новый размер
         self.denoise_tex_a = state.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Denoise Tex A"),
@@ -605,10 +659,23 @@ impl AppLogic for RayApp {
             center_buffer: self.center_buffer.as_entire_buffer_binding(),
             light_buffer: self.light_buffer.as_entire_buffer_binding(),
             spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
+            surface_buffer: self.surface_buffer.as_entire_buffer_binding(),
             gbuffer_position: &self.gbuffer.position_view,
             gbuffer_poly: &self.gbuffer.poly_view,
         };
         self.bind_group_path_splitter = path_splitter::bind_groups::BindGroup0::from_bindings(&state.device, bindings1);
+
+        let bindings_lighting = lighting::bind_groups::BindGroupLayout0 {
+            uf: self.uniform_buffer.as_entire_buffer_binding(),
+            polygons: self.polygons_buffer.as_entire_buffer_binding(),
+            bvh: self.bvh_buffer.as_entire_buffer_binding(),
+            dir_buffer: self.dir_buffer.as_entire_buffer_binding(),
+            center_buffer: self.center_buffer.as_entire_buffer_binding(),
+            light_buffer: self.light_buffer.as_entire_buffer_binding(),
+            spec_buffer: self.spec_buffer.as_entire_buffer_binding(),
+            surface_buffer: self.surface_buffer.as_entire_buffer_binding(),
+        };
+        self.bind_group_lighting = lighting::bind_groups::BindGroup0::from_bindings(&state.device, bindings_lighting);
 
         let bindings2 = compositor::bind_groups::BindGroupLayout0 {
             light_buffer: self.light_buffer.as_entire_buffer_binding(),
@@ -649,32 +716,18 @@ impl AppLogic for RayApp {
                 if key_event.state == winit::event::ElementState::Pressed {
                     match key_event.physical_key {
                         PhysicalKey::Code(KeyCode::F1) => {
-                            self.render_texture.set_pixel_art_mode(state, true);
+                            let scale = if (self.render_texture.scale_percentage() - 0.5).abs() < 0.01 {
+                                1.0
+                            } else {
+                                0.5
+                            };
+                            self.render_texture.set_scale(state, scale);
+                            self.resize(state, state.size);
                             let (vw, vh) = self.render_texture.virtual_size();
-                            println!("🎨 Сглаживание: Nearest. Разрешение: {}x{}", vw, vh);
+                            println!("🚀 Масштаб рендера: {:>3}%. Разрешение: {}x{}", (scale * 100.0) as u32, vw, vh);
                             return true;
                         }
                         PhysicalKey::Code(KeyCode::F2) => {
-                            self.render_texture.set_pixel_art_mode(state, false);
-                            let (vw, vh) = self.render_texture.virtual_size();
-                            println!("🎬 Сглаживание:  Linear. Разрешение: {}x{}", vw, vh);
-                            return true;
-                        }
-                        PhysicalKey::Code(KeyCode::F3) => {
-                            self.render_texture.set_scale(state, 0.5);
-                            self.resize(state, state.size);
-                            let (vw, vh) = self.render_texture.virtual_size();
-                            println!("🚀 Масштаб рендера:  50%. Разрешение: {}x{}", vw, vh);
-                            return true;
-                        }
-                        PhysicalKey::Code(KeyCode::F4) => {
-                            self.render_texture.set_scale(state, 1.0);
-                            self.resize(state, state.size);
-                            let (vw, vh) = self.render_texture.virtual_size();
-                            println!("🖥️ Масштаб рендера: 100%. Разрешение: {}x{}", vw, vh);
-                            return true;
-                        }
-                        PhysicalKey::Code(KeyCode::F5) => {
                             self.denoise_enabled = !self.denoise_enabled;
                             println!(
                                 "🧹 Денойзер: {}",
@@ -682,6 +735,27 @@ impl AppLogic for RayApp {
                             );
                             return true;
                         }
+                        PhysicalKey::Code(KeyCode::F3) => {
+                            self.render_texture.toggle_pixel_art_mode(state);
+                            let (vw, vh) = self.render_texture.virtual_size();
+                            let mode = if self.render_texture.use_pixel_art_style() {
+                                "Nearest"
+                            } else {
+                                "Linear"
+                            };
+                            println!("🎨 Сглаживание: {}. Разрешение: {}x{}", mode, vw, vh);
+                            return true;
+                        }
+                        PhysicalKey::Code(KeyCode::Digit1) => { self.set_lighting_percent(0.1); return true; }
+                        PhysicalKey::Code(KeyCode::Digit2) => { self.set_lighting_percent(0.2); return true; }
+                        PhysicalKey::Code(KeyCode::Digit3) => { self.set_lighting_percent(0.3); return true; }
+                        PhysicalKey::Code(KeyCode::Digit4) => { self.set_lighting_percent(0.4); return true; }
+                        PhysicalKey::Code(KeyCode::Digit5) => { self.set_lighting_percent(0.5); return true; }
+                        PhysicalKey::Code(KeyCode::Digit6) => { self.set_lighting_percent(0.6); return true; }
+                        PhysicalKey::Code(KeyCode::Digit7) => { self.set_lighting_percent(0.7); return true; }
+                        PhysicalKey::Code(KeyCode::Digit8) => { self.set_lighting_percent(0.8); return true; }
+                        PhysicalKey::Code(KeyCode::Digit9) => { self.set_lighting_percent(0.9); return true; }
+                        PhysicalKey::Code(KeyCode::Digit0) => { self.set_lighting_percent(1.0); return true; }
                         _ => {}
                     }
                 }
@@ -715,7 +789,11 @@ impl AppLogic for RayApp {
         }
 
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        
+        let (v_width, v_height) = self.render_texture.virtual_size();
+        let total_pixels = v_width * v_height;
+        let lighting_count = ((total_pixels as f32 * self.lighting_percent).round() as u32)
+            .clamp(1, total_pixels.max(1));
+
         // Формируем uniform-данные кадра: камера, время (для seed генератора)
         // и параметры трассировки.
         let uniform_data = path_splitter::Uniform {
@@ -726,16 +804,21 @@ impl AppLogic for RayApp {
             camera_zoom: self.camera.zoom(),
             pixel_size: self.pixel_size,
             background_color: Vec3::splat(0.1),
-            bounces: 4,
+            bounces: 1,
+            lighting_percent: self.lighting_percent,
+            lighting_count,
+            screen_width: v_width,
+            screen_height: v_height,
         };
 
         let mut byte_buffer = encase::UniformBuffer::new(Vec::new());
         byte_buffer.write(&uniform_data).unwrap();
         state.queue.write_buffer(&self.uniform_buffer, 0, &byte_buffer.into_inner());
 
-        let (v_width, v_height) = self.render_texture.virtual_size();
         let workgroup_x = (v_width + 15) / 16;
         let workgroup_y = (v_height + 15) / 16;
+        // Второй шейдер освещения использует workgroup 64.
+        let lighting_workgroups = (lighting_count + 63) / 64;
 
         // ==========================================
         // ШАГ 0: РАСТЕРИЗАЦИЯ — первое попадание камерного луча в G-buffer.
@@ -791,7 +874,20 @@ impl AppLogic for RayApp {
             cpass1.set_pipeline(&self.path_splitter_pipeline);
             path_splitter::set_bind_groups(&mut cpass1, &self.bind_group_path_splitter);
             cpass1.dispatch_workgroups(workgroup_x, workgroup_y, 1);
-        } // Завершение compute-пасса создает барьер: данные готовы ко второму проходу.
+        }
+
+        // ==========================================
+        // ШАГ 1.5: LIGHTING — шумное освещение только для выбранных пикселей.
+        // ==========================================
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Pass 1.5: Lighting"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.lighting_pipeline);
+            lighting::set_bind_groups(&mut cpass, &self.bind_group_lighting);
+            cpass.dispatch_workgroups(lighting_workgroups, 1, 1);
+        }
 
         // ==========================================
         // ШАГ 2: ДЕНОЙЗЕР ИЗ ТРЁХ ЭТАПОВ (или простой композитинг, если выключен)

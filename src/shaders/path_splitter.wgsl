@@ -19,6 +19,13 @@ struct Uniform {
     background_color: vec3f,
     // максимальное число отскоков луча
     bounces: u32,
+    // доля пикселей, для которых считается освещение (0.1..1.0)
+    lighting_percent: f32,
+    // количество пикселей, для которых считается шумное освещение
+    lighting_count: u32,
+    // размер виртуального экрана в пикселях
+    screen_width: u32,
+    screen_height: u32,
 }
 @binding(0) @group(0) var<uniform> uf: Uniform;
 
@@ -53,22 +60,29 @@ struct BvhNode {
 @binding(2) @group(0) var<storage, read> bvh: array<BvhNode>;
 
 // 8 байт на пиксель: направление луча и длина пути.
-// Знак длины пути кодирует шумность: положительная — шумный путь, отрицательная — чистый.
+// Статус пикселя кодируется значением w:
+//   > 0  — шумный трассированный путь, w = длина пути;
+//   < 0  — чистый трассированный путь (зеркало, свет, фон), w = -длина пути;
+//   == 0 — освещение не считалось (пиксель пропущен), направления нет.
 struct DirData {
-    dir_and_length: vec4<f16>,  // xyz: hit_dir, w: signed path_length
+    dir_and_length: vec4<f16>,  // xyz: hit_dir, w: signed path_length / 0 для пропущенного
 }
 @binding(4) @group(0) var<storage, read_write> dir_buffer: array<DirData>;
 
 // Данные об освещаемой точке (нормаль, материал, поглощающий цвет).
 struct CenterData {
     normal_and_mat: vec4<f16>,  // xyz: hit_normal, w: hit_mat_type
-    color_and_pad: vec4<f16>,   // xyz: color, w: 0.0 (паддинг для кратности 16 байт)
+    // xyz: color, w: расстояние от камеры до освещаемой точки
+    // (для пропущенного пикселя — дистанция первого попадания).
+    color_and_pad: vec4<f16>,
 }
 @binding(5) @group(0) var<storage, read_write> center_buffer: array<CenterData>;
 
 // 8 байт на пиксель: отражённый свет и флаг шума.
 struct LightData {
-    light_and_noisy: vec4<f16>, // xyz: reflected_light, w: has_noisy (1 — шумный путь, -1 — чистый)
+    // xyz: reflected_light,
+    // w: has_noisy (1 — шумный путь, -1 — чистый, 0 — пиксель пропущен).
+    light_and_noisy: vec4<f16>,
 }
 @binding(6) @group(0) var<storage, read_write> light_buffer: array<LightData>;
 
@@ -78,6 +92,14 @@ struct SpecData {
     spec_dir: vec4<f16>, // xyz: mirror reflection dir, w: 0.0
 }
 @binding(8) @group(0) var<storage, read_write> spec_buffer: array<SpecData>;
+
+// Данные для запуска вторичного луча после первой шумной поверхности.
+struct SurfaceData {
+    // xyz: начало вторичного луча (точка + смещение от поверхности),
+    // w: сколько отскоков осталось после первой шумной поверхности.
+    origin_and_bounces: vec4<f32>,
+}
+@binding(9) @group(0) var<storage, read_write> surface_buffer: array<SurfaceData>;
 
 // G-buffer, заполненный растеризацией первого попадания камерного луча.
 // xyz — точка попадания в мире, w — расстояние от камеры.
@@ -330,33 +352,35 @@ fn smart_reflect_ray(ro: vec3f, rd: vec3f, rayHit: RayHit) -> RayReflection {
 
 struct TraceData {
     color: vec3f,
+    // 1 — нашли первую шумную поверхность, -1 — чистый путь (свет/фон).
     has_noisy: f32,
     reflected_light: vec3f,
     hit_mat_type: f32,
     hit_normal: vec3f,
-    hit_dir: vec3f,
     hit_spec_dir: vec3f,
     path_length: f32,
+    lighting_origin: vec3f,
+    remaining_bounces: f32,
 }
 
-// Трассировка с разделением пути.
-// Первое попадание уже известно из G-buffer, остальные отскоки ищутся через BVH.
-fn trace_ray_split(ro_in: vec3f, rd_in: vec3f, first_hit: RayHit) -> TraceData {
+// Трассировка до первой шумной поверхности.
+// Первое попадание уже известно из G-buffer, остальные (через зеркала) ищутся через BVH.
+// Шумное освещение после этой поверхности считает отдельный шейдер lighting.wgsl.
+fn trace_to_noisy(ro_in: vec3f, rd_in: vec3f, first_hit: RayHit) -> TraceData {
     var data: TraceData;
     data.color = vec3f(0.0);
-    data.reflected_light = vec3f(1.0);
     data.has_noisy = -1.0;
+    data.reflected_light = vec3f(1.0);
     data.hit_mat_type = 0.0;
     data.hit_normal = vec3f(0.0);
-    data.hit_dir = vec3f(0.0);
     data.hit_spec_dir = vec3f(0.0);
     data.path_length = 0.0;
+    data.lighting_origin = vec3f(0.0);
+    data.remaining_bounces = 0.0;
 
     var throughput = vec3f(1.0);
     var ro = ro_in;
     var rd = rd_in;
-    var found_noisy = false;
-    var remaining_throughput = vec3f(1.0);
 
     for (var i = uf.bounces; i > 0; i--) {
         var hit = first_hit;
@@ -364,67 +388,40 @@ fn trace_ray_split(ro_in: vec3f, rd_in: vec3f, first_hit: RayHit) -> TraceData {
             hit = cast_ray(ro, rd);
         }
 
-        if (!found_noisy) {
-            // let refl = reflect_ray(ro, rd, hit);
-            data.path_length += hit.dist;
+        data.path_length += hit.dist;
 
-            let hit_poly_idx = hit.hit_poly_idx;
-            var is_noisy = false;
-            
-            if (hit_poly_idx != -1) {
-                let t = abs(polygons[hit_poly_idx].t);
-                // Шумящие поверхности: 0 < t < 2 (т.е. матовые и глосси)
-                if (t > 0.0 && t < 2.0) {
-                    is_noisy = true;
-                }
+        let hit_poly_idx = hit.hit_poly_idx;
+        var is_noisy = false;
+        if (hit_poly_idx != -1) {
+            let t = abs(polygons[hit_poly_idx].t);
+            // Шумные поверхности: 0 < |t| < 2 (матовые и глянцевые).
+            if (t > 0.0 && t < 2.0) {
+                is_noisy = true;
             }
+        }
 
-            if (is_noisy) {
-                // Встретили первую шумящую поверхность
-                let refl = smart_reflect_ray(ro, rd, hit);
+        if (is_noisy) {
+            let poly = polygons[hit_poly_idx];
+            var normal = poly.normal;
+            if (dot(rd, poly.normal) > 0.0) { normal = -poly.normal; }
 
-                found_noisy = true;
-                data.has_noisy = 1.0;
-                data.color = throughput * refl.color;
-                
-                let poly = polygons[hit_poly_idx];
-                data.hit_normal = poly.normal;
-                if (dot(rd, poly.normal) > 0.0) { data.hit_normal = -poly.normal; }
-                data.hit_dir = refl.newRd;
-                data.hit_spec_dir = reflect(rd, data.hit_normal);
-                data.hit_mat_type = poly.t;
-
-                remaining_throughput = vec3f(1.0);
-                if (refl.is_terminal) {
-                    data.reflected_light = remaining_throughput;
-                    break;
-                }
-                ro = refl.newRo;
-                rd = refl.newRd;
-            } else {
-                // Не шумящая поверхность (зеркало, свет или фон)
-                let refl = reflect_ray(ro, rd, hit);
-                
-                throughput *= refl.color;
-                if (refl.is_terminal) {
-                    data.color = throughput;
-                    break;
-                } else if (i == 1) {
-                    data.color = vec3f(0.0);
-                    break;
-                }
-                ro = refl.newRo;
-                rd = refl.newRd;
-            }
+            data.has_noisy = 1.0;
+            data.color = throughput * poly.color;
+            data.hit_normal = normal;
+            data.hit_mat_type = poly.t;
+            data.hit_spec_dir = reflect(rd, normal);
+            data.lighting_origin = ro + rd * hit.dist + normal * 0.0001;
+            data.remaining_bounces = f32(i - 1);
+            return data;
         } else {
+            // Не шумная поверхность (зеркало, свет или фон).
             let refl = reflect_ray(ro, rd, hit);
-            // Уже нашли шумящую, копим остаток пути
-            remaining_throughput *= refl.color;
+            throughput *= refl.color;
             if (refl.is_terminal) {
-                data.reflected_light = remaining_throughput;
+                data.color = throughput;
                 break;
             } else if (i == 1) {
-                data.reflected_light = vec3f(0.0);
+                data.color = vec3f(0.0);
                 break;
             }
             ro = refl.newRo;
@@ -440,12 +437,11 @@ fn trace_ray_split(ro_in: vec3f, rd_in: vec3f, first_hit: RayHit) -> TraceData {
 fn main_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let dimensions = textureDimensions(gbuffer_position);
     if (global_id.x >= dimensions.x || global_id.y >= dimensions.y) { return; }
-    
-    rng_state = new_seed(vec4u(bitcast<u32>(uf.time), global_id.x, global_id.y, 0));
 
     let pixel = vec2<i32>(global_id.xy);
     let hit_data = textureLoad(gbuffer_position, pixel, 0);
     let poly_id = textureLoad(gbuffer_poly, pixel, 0).r;
+    let idx = global_id.y * dimensions.x + global_id.x;
 
     let ro = uf.camera_pos;
     var first_hit = RayHit(-1, 1000000.0);
@@ -456,26 +452,49 @@ fn main_pass1(@builtin(global_invocation_id) global_id: vec3<u32>) {
         rd = normalize(hit_pos - ro);
     }
 
-    let data = trace_ray_split(ro, rd, first_hit);
-    let idx = global_id.y * dimensions.x + global_id.x;
-    
-    // Знак длины пути: положительный для шумного пути, отрицательный для чистого.
-    let encoded_length = data.has_noisy * max(f32(data.path_length), 0.0001);
+    let data = trace_to_noisy(ro, rd, first_hit);
+
+    var encoded_length: f32;
+    var light_value = vec3f(0.0);
+    var light_w: f32;
+    if (data.has_noisy > 0.0) {
+        // Нашли первую шумную поверхность. Свет посчитает lighting.wgsl
+        // только для выбранных пикселей, пока статус 0.
+        encoded_length = 0.0;
+        light_w = 0.0;
+    } else {
+        // Чистый путь (свет/фон, в том числе через зеркала) готов сразу.
+        encoded_length = -max(data.path_length, 0.0001);
+        light_value = data.reflected_light;
+        light_w = -1.0;
+    }
+
+    // Расстояние от камеры до освещаемой точки (для шумного пути — полная длина).
+    let lighting_distance = select(hit_data.w, data.path_length, data.has_noisy >= 0.0);
 
     dir_buffer[idx] = DirData(
-        vec4<f16>(f16(data.hit_dir.x), f16(data.hit_dir.y), f16(data.hit_dir.z), f16(encoded_length))
+        vec4<f16>(f16(0.0), f16(0.0), f16(0.0), f16(encoded_length))
     );
 
     center_buffer[idx] = CenterData(
         vec4<f16>(f16(data.hit_normal.x), f16(data.hit_normal.y), f16(data.hit_normal.z), f16(data.hit_mat_type)),
-        vec4<f16>(f16(data.color.r), f16(data.color.g), f16(data.color.b), f16(0.0))
+        vec4<f16>(f16(data.color.r), f16(data.color.g), f16(data.color.b), f16(lighting_distance))
     );
 
     light_buffer[idx] = LightData(
-        vec4<f16>(f16(data.reflected_light.r), f16(data.reflected_light.g), f16(data.reflected_light.b), f16(data.has_noisy))
+        vec4<f16>(f16(light_value.r), f16(light_value.g), f16(light_value.b), f16(light_w))
     );
 
     spec_buffer[idx] = SpecData(
         vec4<f16>(f16(data.hit_spec_dir.x), f16(data.hit_spec_dir.y), f16(data.hit_spec_dir.z), f16(0.0))
+    );
+
+    surface_buffer[idx] = SurfaceData(
+        vec4<f32>(
+            data.lighting_origin.x,
+            data.lighting_origin.y,
+            data.lighting_origin.z,
+            data.remaining_bounces
+        )
     );
 }

@@ -210,6 +210,18 @@ impl RenderTexture {
         self.resize(state, self.window_width, self.window_height);
     }
 
+    pub fn scale_percentage(&self) -> f32 {
+        self.scale_percentage
+    }
+
+    pub fn toggle_pixel_art_mode(&mut self, state: &AppState) {
+        self.set_pixel_art_mode(state, !self.use_pixel_art_style);
+    }
+
+    pub fn use_pixel_art_style(&self) -> bool {
+        self.use_pixel_art_style
+    }
+
     /// View текстуры для привязки в compute-шейдерах.
     pub fn texture_view(&self) -> &wgpu::TextureView {
         &self.texture_view
